@@ -22,6 +22,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextOut.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Protocol/DevicePath.h>
 #include <Library/DevicePathLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
@@ -1140,6 +1141,34 @@ SelectBlockDevice (
 #define UI_TITLE_COLOR         EFI_TEXT_ATTR (EFI_WHITE, EFI_BLACK)
 #define UI_WARN_COLOR          EFI_TEXT_ATTR (EFI_YELLOW, EFI_BLACK)
 
+/* 真机是 7.9 寸 2048x1536 屏：8x16 点阵按 2 倍放大 = 16x32 字符格（200%），
+   菜单内容固定 60 列宽并在屏幕上居中，在 80x25 文本模式下布局保持不变。 */
+#define UI_FONT_W              8
+#define UI_FONT_H              16
+#define UI_SCALE               2
+#define UI_CONTENT_COLS        60
+#define UI_MAIN_ROWS           13
+
+#include "Font8x16.h"
+
+static EFI_GRAPHICS_OUTPUT_PROTOCOL    *mGop;
+static EFI_GRAPHICS_OUTPUT_BLT_PIXEL   *mBack;
+static UINTN                           mGopWidth;
+static UINTN                           mGopHeight;
+static UINTN                           mCellW;
+static UINTN                           mCellH;
+static UINTN                           mUiLeft;
+static UINTN                           mUiTop;
+static UINTN                           mUiWidth;
+
+/* VGA 16 色调色板，下标即 EFI_TEXT_ATTR 里的颜色编号 */
+static const UINT32 mUiPalette[16] = {
+  0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+  0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+  0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+  0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+};
+
 typedef enum {
   MENU_ACT_START = 0,
   MENU_ACT_DISK,
@@ -1253,12 +1282,159 @@ CheckExitKey (
 }
 
 static VOID
+UiFillRect (
+  IN UINTN   X,
+  IN UINTN   Y,
+  IN UINTN   W,
+  IN UINTN   H,
+  IN UINT32  Rgb
+  )
+{
+  UINTN  Row;
+  UINTN  Col;
+
+  if (X >= mGopWidth || Y >= mGopHeight) {
+    return;
+  }
+  if (X + W > mGopWidth) {
+    W = mGopWidth - X;
+  }
+  if (Y + H > mGopHeight) {
+    H = mGopHeight - Y;
+  }
+  for (Row = 0; Row < H; Row++) {
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *P = &mBack[(Y + Row) * mGopWidth + X];
+    for (Col = 0; Col < W; Col++) {
+      P[Col].Red      = (UINT8)(Rgb >> 16);
+      P[Col].Green    = (UINT8)(Rgb >> 8);
+      P[Col].Blue     = (UINT8)Rgb;
+      P[Col].Reserved = 0;
+    }
+  }
+}
+
+static VOID
+UiBlit (
+  IN UINTN  X,
+  IN UINTN  Y,
+  IN UINTN  W,
+  IN UINTN  H
+  )
+{
+  mGop->Blt (mGop, mBack, EfiBltBufferToVideo, X, Y, X, Y, W, H,
+             mGopWidth * sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+}
+
+static VOID
+UiDrawChar (
+  IN UINTN   X,
+  IN UINTN   Y,
+  IN CHAR16  Ch,
+  IN UINT32  Fg
+  )
+{
+  CONST UINT8  *Glyph;
+  UINTN        Row;
+  UINTN        Col;
+  UINTN        ScaleX;
+  UINTN        ScaleY;
+
+  if (Ch < 0x20 || Ch > 0x7E) {
+    Ch = L'?';
+  }
+  Glyph  = mFont8x16[Ch - 0x20];
+  ScaleX = mCellW / UI_FONT_W;
+  ScaleY = mCellH / UI_FONT_H;
+  for (Row = 0; Row < UI_FONT_H; Row++) {
+    UINT8 Bits = Glyph[Row];
+    for (Col = 0; Col < UI_FONT_W; Col++) {
+      if ((Bits & (UINT8)(0x80U >> Col)) != 0) {
+        UiFillRect (X + Col * ScaleX, Y + Row * ScaleY, ScaleX, ScaleY, Fg);
+      }
+    }
+  }
+}
+
+/* 图形模式下自绘：8x16 点阵按 200% 放大，内容水平居中 */
+static BOOLEAN
+UiGopInit (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Scale;
+  UINTN       Cols  = 0;
+  UINTN       Rows  = 0;
+
+  Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL,
+                                (VOID **)&mGop);
+  if (EFI_ERROR (Status) || mGop == NULL || mGop->Mode == NULL) {
+    mGop = NULL;
+    return FALSE;
+  }
+  mGopWidth  = mGop->Mode->Info->HorizontalResolution;
+  mGopHeight = mGop->Mode->Info->VerticalResolution;
+
+  for (Scale = UI_SCALE; Scale >= 1; Scale--) {
+    mCellW = UI_FONT_W * Scale;
+    mCellH = UI_FONT_H * Scale;
+    Cols   = mGopWidth / mCellW;
+    Rows   = mGopHeight / mCellH;
+    if (Cols >= UI_CONTENT_COLS + 4 && Rows >= UI_MAIN_ROWS + 2) {
+      break;
+    }
+  }
+  if (Cols < UI_CONTENT_COLS + 4) {
+    mGop = NULL;
+    return FALSE;
+  }
+
+  mBack = AllocatePool (mGopWidth * mGopHeight *
+                        sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL));
+  if (mBack == NULL) {
+    mGop = NULL;
+    return FALSE;
+  }
+
+  mCols    = Cols;
+  mRows    = Rows;
+  mUiWidth = UI_CONTENT_COLS * mCellW;
+  if (mUiWidth > mGopWidth) {
+    mUiWidth = (mGopWidth / mCellW) * mCellW;
+  }
+  mUiLeft = ((mGopWidth - mUiWidth) / 2 / 8) * 8;
+  mUiTop  = (Rows > UI_MAIN_ROWS) ? (Rows - UI_MAIN_ROWS) / 2 : 0;
+
+  UiFillRect (0, 0, mGopWidth, mGopHeight, mUiPalette[0]);
+  UiBlit (0, 0, mGopWidth, mGopHeight);
+  return TRUE;
+}
+
+static VOID
+UiClear (
+  VOID
+  )
+{
+  if (mGop != NULL) {
+    UiFillRect (0, 0, mGopWidth, mGopHeight, mUiPalette[0]);
+    UiBlit (0, 0, mGopWidth, mGopHeight);
+    return;
+  }
+  if (gST->ConOut != NULL) {
+    gST->ConOut->ClearScreen (gST->ConOut);
+  }
+}
+
+static VOID
 UiInit (
   VOID
   )
 {
   mCols = 80;
   mRows = 25;
+  if (UiGopInit ()) {
+    return;
+  }
   if (gST->ConOut == NULL) {
     return;
   }
@@ -1284,6 +1460,32 @@ UiPutColor (
   CHAR16  Pad[33];
   UINTN   Len;
   UINTN   i;
+
+  if (mGop != NULL) {
+    UINTN   X;
+    UINTN   Y;
+    UINT32  Fg;
+    UINT32  Bg;
+
+    if (Row >= mRows) {
+      return;
+    }
+    Fg = mUiPalette[Attr & 0x0F];
+    Bg = mUiPalette[(Attr >> 4) & 0x0F];
+    Y  = (mUiTop + Row) * mCellH;
+    UiFillRect (mUiLeft, Y, mUiWidth, mCellH, Bg);
+    Len = StrLen (Text);
+    X   = mUiLeft;
+    for (i = 0; i < Len; i++) {
+      if ((i + 1) * mCellW > mUiWidth) {
+        break;
+      }
+      UiDrawChar (X, Y, Text[i], Fg);
+      X += mCellW;
+    }
+    UiBlit (mUiLeft, Y, mUiWidth, mCellH);
+    return;
+  }
 
   if (gST->ConOut == NULL || Row >= mRows) {
     return;
@@ -1600,6 +1802,7 @@ RunDiskMenu (
   }
 
   FlushInput ();
+  UiClear ();
   RenderDiskMenu (Sel);
   for (;;) {
     if (ReadUiKey (&Key)) {
@@ -1634,6 +1837,7 @@ RunMainMenu (
   UINTN          CountRow  = 6 + MENU_ACT_COUNT + 3;
   SYSTEM_STATUS  LastStatus;
   BOOLEAN        NeedFull  = TRUE;
+  BOOLEAN        NeedClear = TRUE;
   CHAR16         Line[UI_LINE_CHARS];
   EFI_INPUT_KEY  Key;
 
@@ -1644,6 +1848,10 @@ RunMainMenu (
     Sec = Countdown / (1000 / UI_FRAME_MS);
 
     if (NeedFull) {
+      if (NeedClear) {
+        UiClear ();
+        NeedClear = FALSE;
+      }
       ReadSystemStatus ();
       CopyMem (&LastStatus, &mStatus, sizeof (mStatus));
       RenderMainMenu (Sel, Sec);
@@ -1683,6 +1891,7 @@ RunMainMenu (
             mDiskChoice = (UINTN)Pick;
           }
           FlushInput ();
+          NeedClear = TRUE;
         } else {
           return (MENU_ACTION)Sel;
         }
@@ -1708,13 +1917,26 @@ ShowMessage (
 {
   EFI_INPUT_KEY Key;
   UINTN         Spins = 0;
+  UINTN         Row   = 2;
+  CHAR16        Line[UI_LINE_CHARS];
+  CHAR16        Out[UI_LINE_CHARS];
+  CONST CHAR16  *P    = Text;
 
-  if (gST->ConOut == NULL) {
-    Print (L"\n%s\n", Text);
-    return;
+  UiClear ();
+  while (*P != L'\0' && Row < mRows) {
+    UINTN i = 0;
+
+    while (*P != L'\0' && *P != L'\n' && i + 3 < UI_LINE_CHARS) {
+      Line[i++] = *P++;
+    }
+    Line[i] = L'\0';
+    UnicodeSPrint (Out, sizeof (Out), L"  %s", Line);
+    UiPut (Row, Out);
+    Row++;
+    if (*P == L'\n') {
+      P++;
+    }
   }
-  gST->ConOut->ClearScreen (gST->ConOut);
-  Print (L"\n\n  %s\n", Text);
   if (WaitKey && gST->ConIn != NULL) {
     FlushInput ();
     while (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
@@ -1726,7 +1948,7 @@ ShowMessage (
   } else {
     gBS->Stall (1500000);
   }
-  gST->ConOut->ClearScreen (gST->ConOut);
+  UiClear ();
 }
 
 static EFI_STATUS

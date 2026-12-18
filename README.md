@@ -19,7 +19,9 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 
 ## 使用
 把 `USB_Mass_Storage.efi` 放到 ESP（UEFI Shell 里执行即可；改名成
-`\EFI\BOOT\BOOTX64.EFI` 也能被 BDS 直接启动）。启动后是字符界面菜单：
+`\EFI\BOOT\BOOTX64.EFI` 也能被 BDS 直接启动）。启动后是字符界面菜单，
+在 7.9 寸 2048x1536 屏上按 200% 字号显示（8x16 点阵放大 2 倍，功能键区
+16x32 像素一个字符，整屏 128x48 格，菜单内容 60 列居中）：
 
     MiPad2 USB Mass Storage
     =========================================================
@@ -49,6 +51,12 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 - Reboot / Power off 走 `gRT->ResetSystem`。没有 USB Device Mode 协议的
   环境（如 QEMU）下菜单仍可用，Start 会给出提示。
 
+### 显示
+菜单不走 ConOut，而是直接操作 GOP：8x16 点阵按 2 倍放大逐像素绘制到
+后备缓冲，按行 Blt 到帧缓冲，内容在屏幕上水平、垂直居中，选中行的高亮
+条只覆盖内容宽度。屏幕太小时自动退回 100%。找不到 GOP（例如串口控制台）
+时回退到原来的文本模式 80x25 输出。
+
 ## 构建
 
     cd usb_mass_storage/edk2
@@ -66,6 +74,7 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 ## 源码
 - UsbMassStoragePkg/Application/UsbMassStorage/UsbMassStorage.c
 - UsbMassStoragePkg/Application/UsbMassStorage/UsbMassStorage.inf
+- UsbMassStoragePkg/Application/UsbMassStorage/Font8x16.h（菜单用 8x16 点阵字库）
 - UsbMassStoragePkg/UsbMassStoragePkg.dsc / .dec
 - UsbMassStoragePkg/Include/*.h（从 kernelflinger-edge 复制的协议定义：libefiusb 的
   UsbDeviceModeProtocol.h，libkernelflinger/protocol 的 ChargingAppletProtocol.h）
