@@ -1,6 +1,7 @@
 # USB_Mass_Storage.efi
 
-独立 UEFI 应用：把平板上的块设备（默认选最大的非分区、非可移动块设备，通常是 eMMC）
+独立 UEFI 应用：把平板上的块设备（默认选枚举到的第一块内置盘，通常是 eMMC；
+可移动盘不参与自动选择，但可以在磁盘菜单里手动指定）
 通过固件自带的 EFI_USB_DEVICE_MODE_PROTOCOL（DWC xDCI）以 USB Mass Storage
 BOT（Bulk-Only Transport）方式暴露给 USB Host。
 
@@ -44,10 +45,13 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
   readout 位段，TjMax 取 90 °C（Cherry Trail / Air-Mont，需 CPUID.6:EAX[0]
   指示 DTS 支持）；电池走固件 ChargingAppletProtocol 的 GetBatteryInfo。
   协议或硬件不可用时显示 `--`。
-- Target disk 可选自动（最大的非可移动磁盘）或枚举出的具体磁盘。
+- Target disk 可选自动（枚举顺序上的第一块内置盘，跳过可移动盘）或列出的具体磁盘。
 - 20 秒无操作自动开始共享。共享期间 Host 会枚举到 USB Mass Storage 设备
-  （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）；
-  按电源键（BOT 空闲 500 帧后生效）或 q / ESC 返回菜单。
+  （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）。
+  长按音量上或音量下（或按电源键）返回菜单：固件 ButtonArrayControl 自己
+  把长按音量上映射成 SCAN_ESC、长按音量下映射成 0x0D（与电源键同码），
+  所以不用软件计时。0x0D 在正在传输时会先挂起，等这一轮读写结束后再退出，
+  不会掐断拷贝；串口/键盘环境里 q / ESC 同样可用。
 - Reboot / Power off 走 `gRT->ResetSystem`。没有 USB Device Mode 协议的
   环境（如 QEMU）下菜单仍可用，Start 会给出提示。
 

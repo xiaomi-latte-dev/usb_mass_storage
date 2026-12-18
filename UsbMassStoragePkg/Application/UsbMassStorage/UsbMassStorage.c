@@ -997,6 +997,7 @@ HandleCdb (
 
 /* 菜单层使用的退出请求与空闲计数（BOT 循环空闲时允许用电源键退出） */
 static volatile BOOLEAN mExitRequest;
+static volatile BOOLEAN mPendingExit;
 static volatile UINT32  mIdleFrames;
 static BOOLEAN CheckExitKey (VOID);
 
@@ -1071,58 +1072,6 @@ BotLoop (
     }
   }
 
-  return EFI_SUCCESS;
-}
-
-/* ---------------- 选择块设备 ---------------- */
-
-static EFI_STATUS
-SelectBlockDevice (
-  VOID
-  )
-{
-  EFI_HANDLE  *Handles = NULL;
-  UINTN       Count    = 0;
-  UINTN       i;
-  UINT64      BestSize = 0;
-  EFI_STATUS  St;
-
-  St = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL,
-                                &Count, &Handles);
-  if (EFI_ERROR (St) || Count == 0) {
-    return EFI_NOT_FOUND;
-  }
-
-  for (i = 0; i < Count; i++) {
-    EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
-    EFI_STATUS S;
-
-    S = gBS->OpenProtocol (Handles[i], &gEfiBlockIoProtocolGuid,
-                           (VOID **)&Bio, gImageHandle, NULL,
-                           EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-    if (EFI_ERROR (S) || Bio == NULL || Bio->Media == NULL) {
-      continue;
-    }
-    if (!Bio->Media->MediaPresent || Bio->Media->LogicalPartition ||
-        Bio->Media->RemovableMedia || Bio->Media->BlockSize == 0) {
-      continue;
-    }
-    {
-      UINT64 Size = (Bio->Media->LastBlock + 1) * (UINT64)Bio->Media->BlockSize;
-      if (Size > BestSize) {
-        BestSize      = Size;
-        mBlockIo      = Bio;
-        mBlockSize    = Bio->Media->BlockSize;
-        mTotalBlocks  = Bio->Media->LastBlock + 1;
-      }
-    }
-  }
-
-  gBS->FreePool (Handles);
-
-  if (mBlockIo == NULL || mBlockSize == 0 || mTotalBlocks == 0) {
-    return EFI_NOT_FOUND;
-  }
   return EFI_SUCCESS;
 }
 
@@ -1260,7 +1209,14 @@ IsConfirmKey (
                    Key->ScanCode == 0x000D);
 }
 
-/* BOT 运行期间：ESC/q 随时可退出；电源键只在主机空闲较久时退出 */
+/*
+ * BOT 运行期间怎么返回菜单：
+ * ButtonArrayControl 自己会把"长按音量上"映射成 SCAN_ESC、"长按音量下"
+ * 映射成 0x0D（与电源键同码），所以这里不用自己识别按住时长。
+ * - ESC（长按音量上）随时可退；
+ * - 0x0D（长按音量下 / 电源键）只在主机这一帧没在传输时退，避免把
+ *   正在进行的读写掐断。
+ */
 static BOOLEAN
 CheckExitKey (
   VOID
@@ -1275,7 +1231,11 @@ CheckExitKey (
       Key.UnicodeChar == L'q' || Key.UnicodeChar == L'Q') {
     return TRUE;
   }
-  if (IsConfirmKey (&Key) && mIdleFrames > UI_IDLE_EXIT_FRAMES) {
+  if (IsConfirmKey (&Key)) {
+    /* 传输中按下的退出请求先记下，等这一轮传输结束再执行 */
+    mPendingExit = TRUE;
+  }
+  if (mPendingExit && mIdleFrames > 0) {
     return TRUE;
   }
   return FALSE;
@@ -1585,6 +1545,26 @@ EnumerateDisks (
   }
 }
 
+/*
+ * 自动目标按枚举顺序取第一块内置盘。真机上 eMMC 总是最先被枚举到，
+ * 排在后面的可移动盘（U 盘、USB 固态）不参与自动选择；如果一块内置盘
+ * 都没枚举到，才退而取第一块。
+ */
+static UINTN
+AutoDiskIndex (
+  VOID
+  )
+{
+  UINTN i;
+
+  for (i = 0; i < mDiskCount; i++) {
+    if (!mDisks[i].Removable) {
+      return i;
+    }
+  }
+  return 0;
+}
+
 /* CPU 温度：Cherry Trail 走 CPUID.06H DTS + MSR 0x19C，TjMax 按 coretemp 表取 90C */
 static VOID
 ReadSystemStatus (
@@ -1693,14 +1673,8 @@ RenderMainMenu (
     case MENU_ACT_DISK:
       if (mDiskChoice == 0) {
         if (mDiskCount > 0) {
-          UINTN Best = 0;
-          UINTN k;
-          for (k = 1; k < mDiskCount; k++) {
-            if (mDisks[k].SizeBytes > mDisks[Best].SizeBytes) {
-              Best = k;
-            }
-          }
-          FormatSize (mDisks[Best].SizeBytes, Size, 32);
+          UINTN Auto = AutoDiskIndex ();
+          FormatSize (mDisks[Auto].SizeBytes, Size, 32);
           UnicodeSPrint (Line, sizeof (Line),
                          L"  %s Target disk: Auto (%s)", Mark, Size);
         } else {
@@ -2122,13 +2096,14 @@ UefiMain (
     if (mDiskChoice > mDiskCount) {
       mDiskChoice = 0;
     }
+    if (mDiskCount == 0) {
+      ShowMessage (L"No suitable disk found.", TRUE);
+      continue;
+    }
     if (mDiskChoice == 0) {
-      St = SelectBlockDevice ();
-    } else if (mDiskChoice <= mDiskCount) {
-      St = UseDiskEntry (&mDisks[mDiskChoice - 1]);
+      St = UseDiskEntry (&mDisks[AutoDiskIndex ()]);
     } else {
-      mDiskChoice = 0;
-      St = SelectBlockDevice ();
+      St = UseDiskEntry (&mDisks[mDiskChoice - 1]);
     }
     if (EFI_ERROR (St)) {
       ShowMessage (L"No suitable disk found.", TRUE);
@@ -2140,7 +2115,8 @@ UefiMain (
       continue;
     }
 
-    ShowMessage (L"USB sharing started.\n  Press Power (when idle) or q to return.", FALSE);
+    ShowMessage (L"USB sharing started.\n  Long-press Volume Up/Down or press Power to return.",
+                 FALSE);
 
     St = StartUsb ();
     if (EFI_ERROR (St)) {
@@ -2150,8 +2126,10 @@ UefiMain (
     }
 
     mExitRequest = FALSE;
+    mPendingExit = FALSE;
     (VOID)BotLoop ();
     mExitRequest = FALSE;
+    mPendingExit = FALSE;
     StopUsb ();
 
     ShowMessage (L"USB sharing stopped.", FALSE);
