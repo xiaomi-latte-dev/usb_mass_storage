@@ -24,6 +24,8 @@
   MemoryAllocationLib
   BaseLib
   BaseMemoryLib
+  PrintLib
+  UefiRuntimeServicesTableLib
 
 [Protocols]
   gEfiBlockIoProtocolGuid

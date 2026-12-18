@@ -17,13 +17,22 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/PrintLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/SimpleTextIn.h>
+#include <Protocol/SimpleTextOut.h>
+#include <Protocol/DevicePath.h>
+#include <Library/DevicePathLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 
 #include "Usb.h"
 #include "UsbIo.h"
 #include "UsbDeviceLib.h"
 #include "UsbDeviceModeProtocol.h"
+#include "ChargingAppletProtocol.h"
+
+static EFI_GUID gChargingAppletProtocolGuid = CHARGING_APPLET_PROTOCOL_GUID;
 
 #define USB_BOT_CBW_SIGNATURE   0x43425355U
 #define USB_BOT_CSW_SIGNATURE   0x53425355U
@@ -985,6 +994,11 @@ HandleCdb (
 
 /* ---------------- BOT 主循环 ---------------- */
 
+/* 菜单层使用的退出请求与空闲计数（BOT 循环空闲时允许用电源键退出） */
+static volatile BOOLEAN mExitRequest;
+static volatile UINT32  mIdleFrames;
+static BOOLEAN CheckExitKey (VOID);
+
 static EFI_STATUS
 BotLoop (
   VOID
@@ -997,9 +1011,21 @@ BotLoop (
   UINT8        Status;
 
   for (;;) {
+    if (mExitRequest) {
+      mExitRequest = FALSE;
+      return EFI_SUCCESS;
+    }
+
+    /* 空闲时允许用电源键（或 ESC/q）结束共享、返回菜单 */
+    if (CheckExitKey ()) {
+      mExitRequest = TRUE;
+      continue;
+    }
+
     if (!mConfigured) {
       RunTick ();
       gBS->Stall (2000);
+      mIdleFrames++;
       continue;
     }
     if (mBotReset) {
@@ -1011,11 +1037,15 @@ BotLoop (
     /* 接收 CBW */
     if (QueueRx (mLowCbw, 512) != EFI_SUCCESS) {
       gBS->Stall (2000);
+      mIdleFrames++;
       continue;
     }
     if (!WaitXfer (&CbwLen)) {
+      /* WaitXfer 超时约 5 秒，说明主机没有发命令 */
+      mIdleFrames += 500;
       continue;
     }
+    mIdleFrames = 0;
     if (CbwLen < sizeof (USB_BOT_CBW)) {
       /* 短包/无效，忽略 */
       continue;
@@ -1095,38 +1125,639 @@ SelectBlockDevice (
   return EFI_SUCCESS;
 }
 
-/* ---------------- 入口 ---------------- */
+/* ==================== 字符 UI 菜单 ==================== */
 
-EFI_STATUS
-EFIAPI
-UefiMain (
-  IN EFI_HANDLE        ImageHandle,
-  IN EFI_SYSTEM_TABLE  *SystemTable
+#define UI_FRAME_MS            50
+#define UI_REFRESH_FRAMES      10
+#define UI_AUTO_START_SECONDS  20
+#define UI_AUTO_START_FRAMES   (UI_AUTO_START_SECONDS * 1000 / UI_FRAME_MS)
+#define UI_MAX_DISKS           16
+#define UI_LINE_CHARS          128
+#define UI_IDLE_EXIT_FRAMES    500
+
+#define UI_TEXT_COLOR          EFI_TEXT_ATTR (EFI_LIGHTGRAY, EFI_BLACK)
+#define UI_HILITE_COLOR        EFI_TEXT_ATTR (EFI_BLACK, EFI_LIGHTGRAY)
+#define UI_TITLE_COLOR         EFI_TEXT_ATTR (EFI_WHITE, EFI_BLACK)
+#define UI_WARN_COLOR          EFI_TEXT_ATTR (EFI_YELLOW, EFI_BLACK)
+
+typedef enum {
+  MENU_ACT_START = 0,
+  MENU_ACT_DISK,
+  MENU_ACT_REBOOT,
+  MENU_ACT_POWEROFF,
+  MENU_ACT_COUNT
+} MENU_ACTION;
+
+typedef struct {
+  EFI_HANDLE             Handle;
+  EFI_BLOCK_IO_PROTOCOL  *Bio;
+  UINT64                 SizeBytes;
+  UINT32                 BlockSize;
+  BOOLEAN                ReadOnly;
+  BOOLEAN                Removable;
+} DISK_ENTRY;
+
+typedef struct {
+  BOOLEAN TempValid;
+  INT32   TempC;
+  BOOLEAN BatValid;
+  UINT8   BatPercent;
+  BOOLEAN BatCapacityReadable;
+  UINT16  BatVoltageMv;
+  BOOLEAN ChargerPresent;
+} SYSTEM_STATUS;
+
+static DISK_ENTRY                mDisks[UI_MAX_DISKS];
+static UINTN                     mDiskCount;
+static UINTN                     mDiskChoice;   /* 0 = 自动，N = 第 N 块（从 1 起） */
+static SYSTEM_STATUS             mStatus;
+static CHARGING_APPLET_PROTOCOL  *mCharging;
+static UINTN                     mCols;
+static UINTN                     mRows;
+static BOOLEAN                   mUsbBound;
+static BOOLEAN                   mBuffersReady;
+
+static VOID
+FlushInput (
+  VOID
   )
 {
-  EFI_STATUS St;
+  EFI_INPUT_KEY Key;
 
-  gImageHandle = ImageHandle;
-  gST          = SystemTable;
+  if (gST->ConIn == NULL) {
+    return;
+  }
+  gST->ConIn->Reset (gST->ConIn, FALSE);
+  while (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key) == EFI_SUCCESS) {
+  }
+}
 
-  mUsb = NULL;
-  St = gBS->LocateProtocol (&gEfiUsbDeviceModeProtocolGuid, NULL, (VOID **)&mUsb);
-  if (EFI_ERROR (St) || mUsb == NULL) {
-    Print (L"USB Mass Storage: EFI_USB_DEVICE_MODE_PROTOCOL not found\n");
-    return EFI_NOT_FOUND;
+static BOOLEAN
+ReadUiKey (
+  OUT EFI_INPUT_KEY  *Key
+  )
+{
+  if (gST->ConIn == NULL) {
+    return FALSE;
+  }
+  return (BOOLEAN)(gST->ConIn->ReadKeyStroke (gST->ConIn, Key) == EFI_SUCCESS);
+}
+
+static BOOLEAN
+IsUpKey (
+  IN EFI_INPUT_KEY  *Key
+  )
+{
+  return (BOOLEAN)(Key->ScanCode == SCAN_UP ||
+                   Key->UnicodeChar == L'w' || Key->UnicodeChar == L'W');
+}
+
+static BOOLEAN
+IsDownKey (
+  IN EFI_INPUT_KEY  *Key
+  )
+{
+  return (BOOLEAN)(Key->ScanCode == SCAN_DOWN ||
+                   Key->UnicodeChar == L's' || Key->UnicodeChar == L'S');
+}
+
+static BOOLEAN
+IsConfirmKey (
+  IN EFI_INPUT_KEY  *Key
+  )
+{
+  return (BOOLEAN)(Key->UnicodeChar == CHAR_CARRIAGE_RETURN ||
+                   Key->UnicodeChar == L'\n' ||
+                   Key->ScanCode == 0x000D);
+}
+
+/* BOT 运行期间：ESC/q 随时可退出；电源键只在主机空闲较久时退出 */
+static BOOLEAN
+CheckExitKey (
+  VOID
+  )
+{
+  EFI_INPUT_KEY Key;
+
+  if (!ReadUiKey (&Key)) {
+    return FALSE;
+  }
+  if (Key.ScanCode == SCAN_ESC ||
+      Key.UnicodeChar == L'q' || Key.UnicodeChar == L'Q') {
+    return TRUE;
+  }
+  if (IsConfirmKey (&Key) && mIdleFrames > UI_IDLE_EXIT_FRAMES) {
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static VOID
+UiInit (
+  VOID
+  )
+{
+  mCols = 80;
+  mRows = 25;
+  if (gST->ConOut == NULL) {
+    return;
+  }
+  gST->ConOut->SetAttribute (gST->ConOut, UI_TEXT_COLOR);
+  gST->ConOut->ClearScreen (gST->ConOut);
+  if (gST->ConOut->Mode != NULL) {
+    if (EFI_ERROR (gST->ConOut->QueryMode (gST->ConOut,
+                                           gST->ConOut->Mode->Mode,
+                                           &mCols, &mRows))) {
+      mCols = 80;
+      mRows = 25;
+    }
+  }
+}
+
+static VOID
+UiPutColor (
+  IN UINTN         Row,
+  IN CONST CHAR16  *Text,
+  IN UINTN         Attr
+  )
+{
+  CHAR16  Pad[33];
+  UINTN   Len;
+  UINTN   i;
+
+  if (gST->ConOut == NULL || Row >= mRows) {
+    return;
+  }
+  gST->ConOut->SetAttribute (gST->ConOut, Attr);
+  gST->ConOut->SetCursorPosition (gST->ConOut, 0, Row);
+  gST->ConOut->OutputString (gST->ConOut, (CHAR16 *)Text);
+
+  Len = StrLen (Text);
+  for (i = 0; i < 32; i++) {
+    Pad[i] = L' ';
+  }
+  Pad[32] = L'\0';
+  while (Len < mCols) {
+    UINTN Chunk = mCols - Len;
+    if (Chunk > 32) {
+      Chunk = 32;
+    }
+    Pad[Chunk] = L'\0';
+    gST->ConOut->OutputString (gST->ConOut, Pad);
+    Pad[Chunk] = L' ';
+    Len += Chunk;
+  }
+  gST->ConOut->SetAttribute (gST->ConOut, UI_TEXT_COLOR);
+}
+
+static VOID
+UiPut (
+  IN UINTN         Row,
+  IN CONST CHAR16  *Text
+  )
+{
+  UiPutColor (Row, Text, UI_TEXT_COLOR);
+}
+
+static VOID
+FormatSize (
+  IN  UINT64  Bytes,
+  OUT CHAR16  *Buf,
+  IN  UINTN   Chars
+  )
+{
+  UINT64 Mb = Bytes / (1024ULL * 1024ULL);
+
+  if (Mb >= 1024) {
+    UINT64 Gb10 = (Bytes * 10) / (1024ULL * 1024ULL * 1024ULL);
+    UnicodeSPrint (Buf, Chars * sizeof (CHAR16), L"%ld.%ld GB",
+                   (INT64)(Gb10 / 10), (INT64)(Gb10 % 10));
+  } else if (Mb > 0) {
+    UnicodeSPrint (Buf, Chars * sizeof (CHAR16), L"%ld MB", (INT64)Mb);
+  } else {
+    UnicodeSPrint (Buf, Chars * sizeof (CHAR16), L"%ld KB",
+                   (INT64)(Bytes / 1024));
+  }
+}
+
+static VOID
+EnumerateDisks (
+  VOID
+  )
+{
+  EFI_HANDLE  *Handles = NULL;
+  UINTN       Count    = 0;
+  UINTN       i;
+
+  mDiskCount = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid,
+                                          NULL, &Count, &Handles))) {
+    return;
+  }
+  for (i = 0; i < Count && mDiskCount < UI_MAX_DISKS; i++) {
+    EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
+
+    if (EFI_ERROR (gBS->OpenProtocol (Handles[i], &gEfiBlockIoProtocolGuid,
+                                      (VOID **)&Bio, gImageHandle, NULL,
+                                      EFI_OPEN_PROTOCOL_GET_PROTOCOL))) {
+      continue;
+    }
+    if (Bio == NULL || Bio->Media == NULL) {
+      continue;
+    }
+    if (!Bio->Media->MediaPresent || Bio->Media->LogicalPartition ||
+        Bio->Media->BlockSize == 0) {
+      continue;
+    }
+    mDisks[mDiskCount].Handle    = Handles[i];
+    mDisks[mDiskCount].Bio       = Bio;
+    mDisks[mDiskCount].SizeBytes = (Bio->Media->LastBlock + 1) *
+                                   (UINT64)Bio->Media->BlockSize;
+    mDisks[mDiskCount].BlockSize = Bio->Media->BlockSize;
+    mDisks[mDiskCount].ReadOnly  = Bio->Media->ReadOnly;
+    mDisks[mDiskCount].Removable = Bio->Media->RemovableMedia;
+    mDiskCount++;
+  }
+  if (Handles != NULL) {
+    gBS->FreePool (Handles);
+  }
+}
+
+/* CPU 温度：Cherry Trail 走 CPUID.06H DTS + MSR 0x19C，TjMax 按 coretemp 表取 90C */
+static VOID
+ReadSystemStatus (
+  VOID
+  )
+{
+  UINT32 Eax;
+  UINT32 Ebx;
+  UINT32 Ecx;
+  UINT32 Edx;
+
+  SetMem (&mStatus, sizeof (mStatus), 0);
+
+  AsmCpuid (0x6, &Eax, &Ebx, &Ecx, &Edx);
+  if ((Eax & BIT0) != 0) {
+    UINT64 Msr     = AsmReadMsr64 (0x19C);
+    UINT32 Readout = (UINT32)((Msr >> 16) & 0x7F);
+    mStatus.TempC    = 90 - (INT32)Readout;
+    mStatus.TempValid = TRUE;
   }
 
-  St = SelectBlockDevice ();
-  if (EFI_ERROR (St)) {
-    Print (L"USB Mass Storage: no suitable block device\n");
-    return EFI_NOT_FOUND;
+  if (mCharging != NULL) {
+    BATTERY_INFO      Info;
+    BOOLEAN           Present     = FALSE;
+    BOOLEAN           Valid       = FALSE;
+    BOOLEAN           CapReadable = FALSE;
+    BATTERY_VOLTAGE   Volt        = 0;
+    BATTERY_CAPACITY  Cap         = 0;
+    CHARGER_TYPE      Type        = ChargerUndefined;
+
+    SetMem (&Info, sizeof (Info), 0);
+    if (!EFI_ERROR (mCharging->GetBatteryInfo (mCharging, &Info, &Present,
+                                               &Valid, &CapReadable,
+                                               &Volt, &Cap))) {
+      if (Present) {
+        mStatus.BatValid           = TRUE;
+        mStatus.BatCapacityReadable = CapReadable;
+        mStatus.BatPercent         = (UINT8)Cap;
+        mStatus.BatVoltageMv       = (UINT16)Volt;
+      }
+    }
+    if (!EFI_ERROR (mCharging->GetChargerType (mCharging, &Type))) {
+      mStatus.ChargerPresent = (BOOLEAN)(Type != ChargerUndefined);
+    }
+  }
+}
+
+static VOID
+RenderStatusLine (
+  IN UINTN  Row
+  )
+{
+  CHAR16 Line[UI_LINE_CHARS];
+  CHAR16 Temp[64];
+
+  if (mStatus.TempValid) {
+    UnicodeSPrint (Temp, sizeof (Temp), L"CPU %d C", mStatus.TempC);
+  } else {
+    UnicodeSPrint (Temp, sizeof (Temp), L"CPU -- C");
   }
 
-  /* 4GB 以下 DMA 缓冲：CBW / CSW / 数据传输缓冲 */
-  mLowCbw  = AllocLow (512);
-  mLowCsw  = AllocLow (512);
+  if (mStatus.BatValid) {
+    if (mStatus.BatCapacityReadable) {
+      UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery %d%%  %dmV%s",
+                     Temp, (INT32)mStatus.BatPercent,
+                     (INT32)mStatus.BatVoltageMv,
+                     mStatus.ChargerPresent ? L"  [AC]" : L"");
+    } else {
+      UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery --   %dmV%s",
+                     Temp, (INT32)mStatus.BatVoltageMv,
+                     mStatus.ChargerPresent ? L"  [AC]" : L"");
+    }
+  } else {
+    UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery --", Temp);
+  }
+
+  UiPutColor (Row, Line, UI_TITLE_COLOR);
+}
+
+static VOID
+RenderMainMenu (
+  IN UINTN  Sel,
+  IN UINTN  SecondsLeft
+  )
+{
+  CHAR16  Line[UI_LINE_CHARS];
+  CHAR16  Size[32];
+  UINTN   i;
+  UINTN   Row;
+
+  UiPut (0, L"");
+  UiPutColor (1, L"  MiPad2 USB Mass Storage", UI_TITLE_COLOR);
+  UiPut (2, L"  =========================================================");
+  RenderStatusLine (3);
+  UiPut (4, L"  =========================================================");
+  UiPut (5, L"");
+
+  for (i = 0; i < MENU_ACT_COUNT; i++) {
+    UINTN Attr = (i == Sel) ? UI_HILITE_COLOR : UI_TEXT_COLOR;
+    CONST CHAR16 *Mark = (i == Sel) ? L">" : L" ";
+
+    switch (i) {
+    case MENU_ACT_START:
+      UnicodeSPrint (Line, sizeof (Line), L"  %s Start USB sharing", Mark);
+      break;
+    case MENU_ACT_DISK:
+      if (mDiskChoice == 0) {
+        if (mDiskCount > 0) {
+          UINTN Best = 0;
+          UINTN k;
+          for (k = 1; k < mDiskCount; k++) {
+            if (mDisks[k].SizeBytes > mDisks[Best].SizeBytes) {
+              Best = k;
+            }
+          }
+          FormatSize (mDisks[Best].SizeBytes, Size, 32);
+          UnicodeSPrint (Line, sizeof (Line),
+                         L"  %s Target disk: Auto (%s)", Mark, Size);
+        } else {
+          UnicodeSPrint (Line, sizeof (Line),
+                         L"  %s Target disk: Auto (no disk)", Mark);
+        }
+      } else if (mDiskChoice <= mDiskCount) {
+        UINTN Idx = mDiskChoice - 1;
+        FormatSize (mDisks[Idx].SizeBytes, Size, 32);
+        UnicodeSPrint (Line, sizeof (Line), L"  %s Target disk: #%d %s%s%s",
+                       Mark, (INT32)(Idx + 1), Size,
+                       mDisks[Idx].ReadOnly ? L" RO" : L"",
+                       mDisks[Idx].Removable ? L" [removable]" : L"");
+      } else {
+        mDiskChoice = 0;
+        UnicodeSPrint (Line, sizeof (Line),
+                       L"  %s Target disk: Auto", Mark);
+      }
+      break;
+    case MENU_ACT_REBOOT:
+      UnicodeSPrint (Line, sizeof (Line), L"  %s Reboot", Mark);
+      break;
+    case MENU_ACT_POWEROFF:
+      UnicodeSPrint (Line, sizeof (Line), L"  %s Power off", Mark);
+      break;
+    default:
+      Line[0] = L'\0';
+      break;
+    }
+    UiPutColor (6 + i, Line, Attr);
+  }
+
+  Row = 6 + MENU_ACT_COUNT;
+  UiPut (Row, L"");
+  UiPut (Row + 1, L"  ---------------------------------------------------------");
+  UiPut (Row + 2, L"  Volume Up/Down: move    Power button: select");
+  if (SecondsLeft > 0) {
+    UnicodeSPrint (Line, sizeof (Line), L"  Auto start in %d s",
+                   (INT32)SecondsLeft);
+    UiPut (Row + 3, Line);
+  } else {
+    UiPut (Row + 3, L"  Starting...");
+  }
+}
+
+static VOID
+RenderDiskMenu (
+  IN UINTN  Sel
+  )
+{
+  CHAR16  Line[UI_LINE_CHARS];
+  CHAR16  Size[32];
+  UINTN   i;
+  UINTN   Row;
+
+  UiPut (0, L"");
+  UiPutColor (1, L"  Select target disk", UI_TITLE_COLOR);
+  UiPut (2, L"  =========================================================");
+  Row = 3;
+
+  UnicodeSPrint (Line, sizeof (Line), L"  %s Auto (largest disk)",
+                 (Sel == 0) ? L">" : L" ");
+  UiPutColor (Row, Line, (Sel == 0) ? UI_HILITE_COLOR : UI_TEXT_COLOR);
+  Row++;
+
+  for (i = 0; i < mDiskCount; i++) {
+    FormatSize (mDisks[i].SizeBytes, Size, 32);
+    UnicodeSPrint (Line, sizeof (Line), L"  %s #%d  %s  bs=%d%s%s",
+                   (Sel == i + 1) ? L">" : L" ",
+                   (INT32)(i + 1), Size, (INT32)mDisks[i].BlockSize,
+                   mDisks[i].ReadOnly ? L" RO" : L"",
+                   mDisks[i].Removable ? L" [removable]" : L"");
+    UiPutColor (Row, Line, (Sel == i + 1) ? UI_HILITE_COLOR : UI_TEXT_COLOR);
+    Row++;
+  }
+
+  UnicodeSPrint (Line, sizeof (Line), L"  %s Back",
+                 (Sel == mDiskCount + 1) ? L">" : L" ");
+  UiPutColor (Row, Line,
+              (Sel == mDiskCount + 1) ? UI_HILITE_COLOR : UI_TEXT_COLOR);
+  Row++;
+
+  UiPut (Row, L"");
+  UiPut (Row + 1, L"  ---------------------------------------------------------");
+  UiPut (Row + 2, L"  Volume Up/Down: move    Power button: select");
+}
+
+static INTN
+RunDiskMenu (
+  VOID
+  )
+{
+  UINTN         Sel   = (mDiskChoice == 0) ? 0 : mDiskChoice;
+  UINTN         Count = mDiskCount + 2;
+  EFI_INPUT_KEY Key;
+
+  if (Sel > mDiskCount + 1) {
+    Sel = 0;
+  }
+
+  FlushInput ();
+  RenderDiskMenu (Sel);
+  for (;;) {
+    if (ReadUiKey (&Key)) {
+      if (IsUpKey (&Key)) {
+        Sel = (Sel + Count - 1) % Count;
+      } else if (IsDownKey (&Key)) {
+        Sel = (Sel + 1) % Count;
+      } else if (IsConfirmKey (&Key)) {
+        if (Sel == mDiskCount + 1) {
+          return -1;
+        }
+        return (INTN)Sel;
+      } else if (Key.ScanCode == SCAN_ESC) {
+        return -1;
+      }
+      RenderDiskMenu (Sel);
+    }
+    gBS->Stall (UI_FRAME_MS * 1000);
+  }
+}
+
+static MENU_ACTION
+RunMainMenu (
+  VOID
+  )
+{
+  UINTN          Sel       = 0;
+  UINTN          Frame     = 0;
+  UINTN          Countdown = UI_AUTO_START_FRAMES;
+  UINTN          LastSec   = 0xFFFFFFFF;
+  UINTN          Sec;
+  UINTN          CountRow  = 6 + MENU_ACT_COUNT + 3;
+  SYSTEM_STATUS  LastStatus;
+  BOOLEAN        NeedFull  = TRUE;
+  CHAR16         Line[UI_LINE_CHARS];
+  EFI_INPUT_KEY  Key;
+
+  SetMem (&LastStatus, sizeof (LastStatus), 0);
+  FlushInput ();
+
+  for (;;) {
+    Sec = Countdown / (1000 / UI_FRAME_MS);
+
+    if (NeedFull) {
+      ReadSystemStatus ();
+      CopyMem (&LastStatus, &mStatus, sizeof (mStatus));
+      RenderMainMenu (Sel, Sec);
+      LastSec  = Sec;
+      NeedFull = FALSE;
+    } else {
+      if ((Frame % UI_REFRESH_FRAMES) == 0) {
+        ReadSystemStatus ();
+        if (CompareMem (&LastStatus, &mStatus, sizeof (mStatus)) != 0) {
+          CopyMem (&LastStatus, &mStatus, sizeof (mStatus));
+          RenderStatusLine (3);
+        }
+      }
+      if (Sec != LastSec) {
+        if (Sec > 0) {
+          UnicodeSPrint (Line, sizeof (Line), L"  Auto start in %d s",
+                         (INT32)Sec);
+          UiPut (CountRow, Line);
+        } else {
+          UiPut (CountRow, L"  Starting...");
+        }
+        LastSec = Sec;
+      }
+    }
+
+    if (ReadUiKey (&Key)) {
+      Countdown = UI_AUTO_START_FRAMES;
+      NeedFull  = TRUE;
+      if (IsUpKey (&Key)) {
+        Sel = (Sel + MENU_ACT_COUNT - 1) % MENU_ACT_COUNT;
+      } else if (IsDownKey (&Key)) {
+        Sel = (Sel + 1) % MENU_ACT_COUNT;
+      } else if (IsConfirmKey (&Key)) {
+        if (Sel == MENU_ACT_DISK) {
+          INTN Pick = RunDiskMenu ();
+          if (Pick >= 0) {
+            mDiskChoice = (UINTN)Pick;
+          }
+          FlushInput ();
+        } else {
+          return (MENU_ACTION)Sel;
+        }
+      }
+    }
+
+    gBS->Stall (UI_FRAME_MS * 1000);
+    Frame++;
+    if (Countdown > 0) {
+      Countdown--;
+      if (Countdown == 0) {
+        return MENU_ACT_START;
+      }
+    }
+  }
+}
+
+static VOID
+ShowMessage (
+  IN CONST CHAR16  *Text,
+  IN BOOLEAN       WaitKey
+  )
+{
+  EFI_INPUT_KEY Key;
+  UINTN         Spins = 0;
+
+  if (gST->ConOut == NULL) {
+    Print (L"\n%s\n", Text);
+    return;
+  }
+  gST->ConOut->ClearScreen (gST->ConOut);
+  Print (L"\n\n  %s\n", Text);
+  if (WaitKey && gST->ConIn != NULL) {
+    FlushInput ();
+    while (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+      gBS->Stall (100000);
+      if (++Spins > 50) {
+        break;
+      }
+    }
+  } else {
+    gBS->Stall (1500000);
+  }
+  gST->ConOut->ClearScreen (gST->ConOut);
+}
+
+static EFI_STATUS
+UseDiskEntry (
+  IN DISK_ENTRY  *Entry
+  )
+{
+  if (Entry == NULL || Entry->Bio == NULL || Entry->Bio->Media == NULL) {
+    return EFI_NOT_FOUND;
+  }
+  if (!Entry->Bio->Media->MediaPresent || Entry->Bio->Media->BlockSize == 0) {
+    return EFI_NOT_FOUND;
+  }
+  mBlockIo     = Entry->Bio;
+  mBlockSize   = Entry->Bio->Media->BlockSize;
+  mTotalBlocks = Entry->Bio->Media->LastBlock + 1;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS
+PrepareBuffers (
+  VOID
+  )
+{
+  if (mBuffersReady) {
+    return EFI_SUCCESS;
+  }
+
+  mLowCbw = AllocLow (512);
+  mLowCsw = AllocLow (512);
   if (mLowCbw == NULL || mLowCsw == NULL) {
-    Print (L"USB Mass Storage: low buffer allocation failed\n");
     return EFI_OUT_OF_RESOURCES;
   }
 
@@ -1148,7 +1779,6 @@ UefiMain (
     mDataChunk = 64 * 1024;
   }
   if (mLowData == NULL) {
-    Print (L"USB Mass Storage: data buffer allocation failed\n");
     return EFI_OUT_OF_RESOURCES;
   }
 
@@ -1157,26 +1787,151 @@ UefiMain (
   mDevObj.SetupCallback  = BotSetupCallback;
   mDevObj.DataCallback   = BotDataCallback;
 
-  St = mUsb->InitXdci (mUsb);
+  mBuffersReady = TRUE;
+  return EFI_SUCCESS;
+}
+
+static EFI_STATUS
+StartUsb (
+  VOID
+  )
+{
+  EFI_STATUS St;
+
+  if (mUsb == NULL) {
+    return EFI_NOT_FOUND;
+  }
+
+  St = PrepareBuffers ();
   if (EFI_ERROR (St)) {
-    Print (L"USB Mass Storage: InitXdci failed: %r\n", St);
     return St;
   }
-  St = mUsb->Bind (mUsb, &mDevObj);
-  if (EFI_ERROR (St)) {
-    Print (L"USB Mass Storage: Bind failed: %r\n", St);
-    return St;
-  }
-  St = mUsb->Connect (mUsb);
-  if (EFI_ERROR (St)) {
-    Print (L"USB Mass Storage: Connect failed: %r\n", St);
-    return St;
+
+  if (!mUsbBound) {
+    St = mUsb->InitXdci (mUsb);
+    if (EFI_ERROR (St) && St != EFI_ALREADY_STARTED) {
+      return St;
+    }
+    St = mUsb->Bind (mUsb, &mDevObj);
+    if (EFI_ERROR (St)) {
+      return St;
+    }
+    mUsbBound = TRUE;
   }
 
   mConfigured = FALSE;
   mBotReset   = FALSE;
   mXferDone   = FALSE;
+  mIdleFrames = 0;
   ClearSense ();
 
-  return BotLoop ();
+  return mUsb->Connect (mUsb);
+}
+
+static VOID
+StopUsb (
+  VOID
+  )
+{
+  if (mUsb == NULL || !mUsbBound) {
+    return;
+  }
+  mUsb->Stop (mUsb);
+  mUsb->DisConnect (mUsb);
+  mConfigured = FALSE;
+  mXferDone   = FALSE;
+  mBotReset   = FALSE;
+}
+
+
+/* ---------------- 入口 ---------------- */
+
+EFI_STATUS
+EFIAPI
+UefiMain (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS   St;
+  MENU_ACTION  Action;
+
+  gImageHandle = ImageHandle;
+  gST          = SystemTable;
+
+  UiInit ();
+
+  /* USB Device Mode 协议：没有也能进菜单看状态 */
+  mUsb = NULL;
+  St = gBS->LocateProtocol (&gEfiUsbDeviceModeProtocolGuid, NULL, (VOID **)&mUsb);
+  if (EFI_ERROR (St)) {
+    mUsb = NULL;
+  }
+
+  /* 充电协议：拿不到则电池显示 -- */
+  mCharging = NULL;
+  St = gBS->LocateProtocol (&gChargingAppletProtocolGuid, NULL, (VOID **)&mCharging);
+  if (EFI_ERROR (St)) {
+    mCharging = NULL;
+  }
+
+  mDiskCount  = 0;
+  mDiskChoice = 0;
+  EnumerateDisks ();
+
+  for (;;) {
+    Action = RunMainMenu ();
+
+    if (Action == MENU_ACT_REBOOT) {
+      ShowMessage (L"Rebooting ...", FALSE);
+      gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
+      gBS->Stall (2000000);
+      continue;
+    }
+    if (Action == MENU_ACT_POWEROFF) {
+      ShowMessage (L"Powering off ...", FALSE);
+      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+      gBS->Stall (2000000);
+      continue;
+    }
+
+    /* MENU_ACT_START：重新枚举，磁盘可能被插拔 */
+    EnumerateDisks ();
+    if (mDiskChoice > mDiskCount) {
+      mDiskChoice = 0;
+    }
+    if (mDiskChoice == 0) {
+      St = SelectBlockDevice ();
+    } else if (mDiskChoice <= mDiskCount) {
+      St = UseDiskEntry (&mDisks[mDiskChoice - 1]);
+    } else {
+      mDiskChoice = 0;
+      St = SelectBlockDevice ();
+    }
+    if (EFI_ERROR (St)) {
+      ShowMessage (L"No suitable disk found.", TRUE);
+      continue;
+    }
+
+    if (mUsb == NULL) {
+      ShowMessage (L"USB Device Mode protocol not available.", TRUE);
+      continue;
+    }
+
+    ShowMessage (L"USB sharing started.\n  Press Power (when idle) or q to return.", FALSE);
+
+    St = StartUsb ();
+    if (EFI_ERROR (St)) {
+      ShowMessage (L"USB start failed.", TRUE);
+      StopUsb ();
+      continue;
+    }
+
+    mExitRequest = FALSE;
+    (VOID)BotLoop ();
+    mExitRequest = FALSE;
+    StopUsb ();
+
+    ShowMessage (L"USB sharing stopped.", FALSE);
+  }
 }

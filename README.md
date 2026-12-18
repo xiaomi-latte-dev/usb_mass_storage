@@ -18,12 +18,36 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 - 每次 bulk 传输限制 1MB 分块，降低突发功耗。
 
 ## 使用
-在 UEFI Shell 或通过 `fastboot boot` 等方式运行：
+把 `USB_Mass_Storage.efi` 放到 ESP（UEFI Shell 里执行即可；改名成
+`\EFI\BOOT\BOOTX64.EFI` 也能被 BDS 直接启动）。启动后是字符界面菜单：
 
-    USB_Mass_Storage.efi
+    MiPad2 USB Mass Storage
+    =========================================================
+    CPU 48 C    Battery 76% (3.9 V)
+    =========================================================
 
-运行后 Host 会枚举到一个 USB Mass Storage 设备（VID 0x0525 / PID 0xA4A5，
-厂商字符串 MiPad2，产品名 USB Mass Storage）。Ctrl+C 或断电退出。
+    > Start USB sharing
+      Target disk: Auto (64 MB)
+      Reboot
+      Power off
+
+    ---------------------------------------------------------
+    Volume Up/Down: move    Power button: select
+    Auto start in 20 s
+
+- 音量键上下移动，电源键确认。固件 ButtonArrayControl 把音量键上报为
+  `SCAN_UP` / `SCAN_DOWN`，电源键上报为 `CHAR_CARRIAGE_RETURN`（回车）。
+  串口/键盘环境里 w/s/回车 同样可用。
+- 状态行显示 CPU 温度与电池：温度读 MSR_IA32_THERM_STATUS(0x19C) 的
+  readout 位段，TjMax 取 90 °C（Cherry Trail / Air-Mont，需 CPUID.6:EAX[0]
+  指示 DTS 支持）；电池走固件 ChargingAppletProtocol 的 GetBatteryInfo。
+  协议或硬件不可用时显示 `--`。
+- Target disk 可选自动（最大的非可移动磁盘）或枚举出的具体磁盘。
+- 20 秒无操作自动开始共享。共享期间 Host 会枚举到 USB Mass Storage 设备
+  （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）；
+  按电源键（BOT 空闲 500 帧后生效）或 q / ESC 返回菜单。
+- Reboot / Power off 走 `gRT->ResetSystem`。没有 USB Device Mode 协议的
+  环境（如 QEMU）下菜单仍可用，Start 会给出提示。
 
 ## 构建
 
@@ -43,4 +67,5 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 - UsbMassStoragePkg/Application/UsbMassStorage/UsbMassStorage.c
 - UsbMassStoragePkg/Application/UsbMassStorage/UsbMassStorage.inf
 - UsbMassStoragePkg/UsbMassStoragePkg.dsc / .dec
-- UsbMassStoragePkg/Include/*.h（从 kernelflinger-edge libefiusb 复制的协议定义）
+- UsbMassStoragePkg/Include/*.h（从 kernelflinger-edge 复制的协议定义：libefiusb 的
+  UsbDeviceModeProtocol.h，libkernelflinger/protocol 的 ChargingAppletProtocol.h）
