@@ -61,6 +61,28 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 条只覆盖内容宽度。屏幕太小时自动退回 100%。找不到 GOP（例如串口控制台）
 时回退到原来的文本模式 80x25 输出。
 
+### Secure Boot 签名
+
+产物默认不签名。要在开启 Secure Boot 的环境里加载，用本仓库 MOK 补签：
+
+    ./scripts/sign.sh --key-dir ../xiaomi-latte-flash_tools/device_files USB_Mass_Storage.efi
+
+脚本按这个顺序做事：
+
+1. 在 `--key-dir`（默认当前目录）找 `MOK.key` / `MOK.crt`，缺任一个就警告并跳过，
+   退出码仍是 0 —— 签名是可选步骤，不该让构建失败；
+2. 用 `sbverify --cert MOK.crt` 判断产物是否已经由这份 MOK 签过，签过就跳过。
+   不用 sbverify 的默认密钥环：本机通常没有 MOK 私钥对应的证书，默认校验会把
+   签过的文件误判成未签名，导致每次构建都重签；
+3. 没签过才 `sbsign`，签完再 `sbverify` 回验一次。
+
+shim 和 grub 不在处理范围内，脚本不碰也不验签：shim 是微软签名的，它内嵌的
+fedoraca 会替我们校验 grub 的签名。
+
+`sbsign` 允许 `--output` 指向输入文件自身（strace 可确认它先一次 read 完整个
+文件、close，之后才 open(O_TRUNC) 写回，签名追加 2288 字节），但脚本仍写到同目录
+临时文件再 mv：签名中途失败或断电时，原产物不会被截成半个文件。
+
 ## 构建
 
     cd usb_mass_storage/edk2
