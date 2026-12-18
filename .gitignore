@@ -1,0 +1,6 @@
+edk2/Build/
+edk2/Conf/
+edk2/.cache/
+*.pyc
+__pycache__/
+*.efi

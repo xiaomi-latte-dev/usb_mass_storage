@@ -1,0 +1,29 @@
+## @file
+# UsbMassStorage UEFI Application
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = USB_Mass_Storage
+  FILE_GUID                      = 6f1a2b3c-4d5e-6f70-8091-a2b3c4d5e6f7
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  UsbMassStorage.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  UsbMassStoragePkg/UsbMassStoragePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiLib
+  UefiBootServicesTableLib
+  MemoryAllocationLib
+  BaseLib
+  BaseMemoryLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid

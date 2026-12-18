@@ -1,0 +1,17 @@
+## @file
+# UsbMassStoragePkg Package Definition File
+##
+
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = UsbMassStoragePkg
+  PACKAGE_GUID      = 7a7c3b8e-4c0e-4d4f-9a58-1234567890ab
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include
+
+[LibraryClasses]
+
+[PcdsFixedAtBuild]
+  gUsbMassStoragePkgTokenSpaceGuid.PcdUsbMassStorageDebug|FALSE|BOOLEAN|0x00010001
