@@ -423,18 +423,25 @@ QueueRx (
   return St;
 }
 
-/* 等待当前 outstanding 传输完成；期间调用 Run 维持事件 timer */
+/* 等待当前 outstanding 传输完成；期间调用 Run 维持事件 timer。
+   PollUs 是两次 Run 之间额外睡多少微秒。固件 UsbDeviceRun 每次只轮询 50us
+   就返回，所以传 0 就是纯 50us 粒度的忙轮询，用于数据阶段和 CSW 这种紧耦合
+   的等待；空闲等 CBW 时传 1000，省一点 CPU。 */
 static BOOLEAN
-WaitXfer (
-  OUT UINT32  *ActualLen
+WaitXferPoll (
+  OUT UINT32  *ActualLen,
+  IN  UINT32  PollUs
   )
 {
-  UINTN Tries = 0;
+  UINTN Tries    = 0;
+  UINTN MaxTries = (PollUs == 0) ? 60000 : 5000;
 
   while (!mXferDone) {
     RunTick ();
-    gBS->Stall (1000);
-    if (++Tries > 5000) {
+    if (PollUs != 0) {
+      gBS->Stall (PollUs);
+    }
+    if (++Tries > MaxTries) {
       mXferDone = FALSE;
       if (ActualLen != NULL) {
         *ActualLen = 0;
@@ -488,7 +495,7 @@ SendSmallIn (
   if (QueueTx (mLowData, Len) != EFI_SUCCESS) {
     return 0;
   }
-  WaitXfer (&Actual);
+  WaitXferPoll (&Actual, 0);
   return Actual;
 }
 
@@ -514,7 +521,7 @@ DrainOut (
     if (QueueRx (mLowData, Chunk) != EFI_SUCCESS) {
       break;
     }
-    WaitXfer (&Actual);
+    WaitXferPoll (&Actual, 0);
     if (Actual == 0) {
       break;
     }
@@ -565,7 +572,7 @@ SendReadBlocks (
       *Sent = TotalSent;
       return EFI_DEVICE_ERROR;
     }
-    WaitXfer (&Actual);
+    WaitXferPoll (&Actual, 0);
     if (Actual != Bytes) {
       *Sent = TotalSent + Actual;
       return EFI_DEVICE_ERROR;
@@ -605,7 +612,7 @@ RecvWriteBlocks (
       *Consumed = Total;
       return EFI_DEVICE_ERROR;
     }
-    WaitXfer (&Actual);
+    WaitXferPoll (&Actual, 0);
     if (Actual == 0) {
       *Consumed = Total;
       return EFI_DEVICE_ERROR;
@@ -1046,7 +1053,7 @@ BotLoop (
       mIdleFrames++;
       continue;
     }
-    if (!WaitXfer (&CbwLen)) {
+    if (!WaitXferPoll (&CbwLen, 1000)) {
       /* WaitXfer 超时约 5 秒，说明主机没有发命令 */
       mIdleFrames += 500;
       continue;
@@ -1073,7 +1080,7 @@ BotLoop (
     Csw.CmdStatus = (Status == SCSI_STATUS_GOOD) ? 0 : 1;
     CopyMem (mLowCsw, &Csw, sizeof (Csw));
     if (QueueTx (mLowCsw, sizeof (Csw)) == EFI_SUCCESS) {
-      WaitXfer (&CbwLen);
+      WaitXferPoll (&CbwLen, 0);
     }
   }
 
