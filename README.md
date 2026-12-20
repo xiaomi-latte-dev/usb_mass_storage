@@ -3,13 +3,15 @@
 独立 UEFI 应用：把平板上的块设备（默认选枚举到的第一块内置盘，通常是 eMMC；
 可移动盘不参与自动选择，但可以在磁盘菜单里手动指定）
 通过固件自带的 EFI_USB_DEVICE_MODE_PROTOCOL（DWC xDCI）以 USB Mass Storage
-BOT（Bulk-Only Transport）方式暴露给 USB Host。
+UAS（USB Attached SCSI）方式暴露给 USB Host。
 
 ## 用途
 - Host 端直接当普通 U 盘读写，文件系统（NTFS / exFAT / ext4 ...）由 Host 操作系统解析，
   不经过 fastboot 的镜像协议，也不依赖 kernelflinger 的下载缓冲。
-- 走 BOT 而非 UAS：USB 2.0 + eMMC 场景下 UAS 多队列/NCQ 优势无法发挥，
-  而 BOT 端点少、事件少、CPU 轮询负担低，更省电、发热更低、兼容性更好。
+- 走 UAS（接口 class 8 / subclass 6 / protocol 0x62，4 条 bulk 管道）：
+  命令用 tag 标识、主机不必等 CSW 就能继续排下一条，USB 2.0 上同样支持
+  （Linux USB2 下 qdepth 为 32，Windows 8 及以上也支持 USB2 UAS）。
+  原来的 BOT 实现保留在源码中（`#if 0`）备查。
 
 ## 4GB 以下 DMA 约束
 BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh 恒为 0，
@@ -27,6 +29,18 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
 （Signature `0x55534244`，`XdciPollTimer` 位于协议指针 -8），在每次等待传输时用
 `gBS->SignalEvent` + 临时 `RaiseTPL(TPL_NOTIFY)` 立刻派发同一个通知函数，把事件
 处理粒度降到 50us 的轮询。若固件布局不符（Signature 不匹配），自动退回原行为。
+
+### UAS
+
+- 描述符：接口协议 0x62，4 条 bulk 端点（CMD 0x01 OUT、STATUS 0x82 IN、
+  DATA_IN 0x83 IN、DATA_OUT 0x04 OUT），每个端点后跟 4 字节 pipe usage
+  描述符（bPipeID 1/2/3/4）。
+- USB 2.0（非 streams）流程：收 Command IU → 有数据阶段时先在 status 管道发
+  READ_READY / WRITE_READY（4 字节）→ 数据收发（复用原 BOT 的 SCSI 处理）→
+  发 Status IU（16 字节头；CHECK 时附 18 字节 sense）。
+- 命令一次处理一条，但主机可以提前把多条 Command IU 排在 command 管道里，
+  设备收下一条时不必等主机重新发 CBW，省掉 BOT 的握手空档。
+- 等待 Command IU 时每 ~16ms 调用一次 ReadKeyStroke，长按退出键才能生效。
 
 ## 使用
 把 `USB_Mass_Storage.efi` 放到 ESP（UEFI Shell 里执行即可；改名成
@@ -75,7 +89,7 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
       Long-press Volume Up/Down or Power to stop.
 
 - 状态行每 0.5 秒刷新一次（命令数、实时带宽、累计字节），由 500ms 定时器
-  只置刷新标志、绘制仍在 BOT 主循环里做，且只重画这一行，避免拖慢传输：
+  只置刷新标志、绘制仍在共享主循环里做，且只重画这一行，避免拖慢传输：
   带宽按最近 0.5 秒的字节差换算，刷新间隔内的字节累加只是加法。
 - 共享期间 Host 会枚举到 USB Mass Storage 设备
   （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）。

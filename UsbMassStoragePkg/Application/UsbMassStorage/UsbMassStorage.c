@@ -41,10 +41,18 @@ static EFI_GUID gChargingAppletProtocolGuid = CHARGING_APPLET_PROTOCOL_GUID;
 
 #define USB_MS_CLASS            0x08
 #define USB_MS_SUBCLASS_SCSI    0x06
-#define USB_MS_PROTOCOL_BOT     0x50
+#define USB_MS_PROTOCOL_UAS     0x62
 
-#define USB_MSC_EP_IN           0x81
-#define USB_MSC_EP_OUT          0x02
+/* UAS 四条 bulk 管道（pipe usage 描述符里的 bPipeID） */
+#define USB_UAS_PIPE_CMD        1
+#define USB_UAS_PIPE_STATUS     2
+#define USB_UAS_PIPE_DATA_IN    3
+#define USB_UAS_PIPE_DATA_OUT   4
+
+#define USB_UAS_EP_CMD          0x01   /* bulk OUT：Command IU */
+#define USB_UAS_EP_STATUS       0x82   /* bulk IN ：Status/Response/Ready IU */
+#define USB_UAS_EP_DATA_IN      0x83   /* bulk IN ：读数据 */
+#define USB_UAS_EP_DATA_OUT     0x04   /* bulk OUT：写数据 */
 #define USB_EP0_MAX_PKT         64
 #define USB_BULK_MAX_PKT        512
 
@@ -94,12 +102,74 @@ typedef struct {
   UINT8   CmdStatus;
 } USB_BOT_CSW;
 
+/* UAS pipe usage 描述符（类特定端点描述符，类型 0x24） */
+typedef struct {
+  UINT8  Length;
+  UINT8  DescriptorType;
+  UINT8  PipeId;
+  UINT8  Reserved;
+} USB_UAS_PIPE_USAGE_DESC;
+
 typedef struct {
   USB_CONFIG_DESCRIPTOR    Config;
   USB_INTERFACE_DESCRIPTOR Interface;
-  USB_ENDPOINT_DESCRIPTOR  EpIn;
-  USB_ENDPOINT_DESCRIPTOR  EpOut;
-} MSC_CONFIG_DESC;
+  USB_ENDPOINT_DESCRIPTOR  EpCmd;
+  USB_UAS_PIPE_USAGE_DESC  EpCmdPipe;
+  USB_ENDPOINT_DESCRIPTOR  EpStatus;
+  USB_UAS_PIPE_USAGE_DESC  EpStatusPipe;
+  USB_ENDPOINT_DESCRIPTOR  EpDataIn;
+  USB_UAS_PIPE_USAGE_DESC  EpDataInPipe;
+  USB_ENDPOINT_DESCRIPTOR  EpDataOut;
+  USB_UAS_PIPE_USAGE_DESC  EpDataOutPipe;
+} UAS_CONFIG_DESC;
+
+/* UAS Information Unit 定义（大端），取自 Linux include/linux/usb/uas.h */
+#define UAS_IU_COMMAND          0x01
+#define UAS_IU_STATUS           0x03
+#define UAS_IU_RESPONSE         0x04
+#define UAS_IU_TASK_MGMT        0x05
+#define UAS_IU_READ_READY       0x06
+#define UAS_IU_WRITE_READY      0x07
+
+#define UAS_RC_INVALID_INFO_UNIT 0x02
+#define UAS_RC_TMF_FAILED        0x05
+
+typedef struct {
+  UINT8   IuId;
+  UINT8   Rsvd1;
+  UINT8   Tag[2];
+} UAS_IU_HEADER;              /* 4 字节：READ_READY / WRITE_READY 也用这个 */
+
+typedef struct {
+  UINT8   IuId;
+  UINT8   Rsvd1;
+  UINT8   Tag[2];
+  UINT8   PrioAttr;
+  UINT8   Rsvd5;
+  UINT8   Len;
+  UINT8   Rsvd7;
+  UINT8   Lun[8];
+  UINT8   Cdb[16];
+} UAS_COMMAND_IU;              /* 32 字节 */
+
+typedef struct {
+  UINT8   IuId;
+  UINT8   Rsvd1;
+  UINT8   Tag[2];
+  UINT8   StatusQual[2];
+  UINT8   Status;
+  UINT8   Rsvd7[7];
+  UINT8   Len[2];
+  UINT8   Sense[18];
+} UAS_STATUS_IU;               /* 16 字节头 + 18 字节 sense */
+
+typedef struct {
+  UINT8   IuId;
+  UINT8   Rsvd1;
+  UINT8   Tag[2];
+  UINT8   AddInfo[3];
+  UINT8   ResponseCode;
+} UAS_RESPONSE_IU;             /* 8 字节 */
 #pragma pack()
 
 typedef EFI_STATUS (EFIAPI *USB_RUN3_FN)(
@@ -121,9 +191,11 @@ static EFI_USB_DEVICE_MODE_PROTOCOL *mUsb;
 static USB_DEVICE_OBJ               mDevObj;
 static USB_DEVICE_CONFIG_OBJ        mConfigObjStorage[1];
 static USB_DEVICE_INTERFACE_OBJ     mInterfaceObjStorage[1];
-static USB_DEVICE_ENDPOINT_OBJ      mEndpointObjStorage[2];
+static USB_DEVICE_ENDPOINT_OBJ      mEndpointObjStorage[4];
 static USB_DEVICE_DESCRIPTOR        mDeviceDesc;
-static MSC_CONFIG_DESC              mConfigDesc;
+static UAS_CONFIG_DESC              mConfigDesc;
+static USB_ENDPOINT_DESCRIPTOR      *mDataInEp;   /* 数据阶段 IN 端点（BOT=EpIn，UAS=EpDataIn） */
+static USB_ENDPOINT_DESCRIPTOR      *mDataOutEp;  /* 数据阶段 OUT 端点 */
 static USB_STRING_DESCRIPTOR        mStringTable[6];
 
 static EFI_BLOCK_IO_PROTOCOL        *mBlockIo;
@@ -262,7 +334,7 @@ BuildDescriptors (
   SetMem (&mConfigDesc, sizeof (mConfigDesc), 0);
   mConfigDesc.Config.Length              = sizeof (USB_CONFIG_DESCRIPTOR);
   mConfigDesc.Config.DescriptorType      = 2;
-  mConfigDesc.Config.TotalLength         = sizeof (MSC_CONFIG_DESC);
+  mConfigDesc.Config.TotalLength         = sizeof (UAS_CONFIG_DESC);
   mConfigDesc.Config.NumInterfaces       = 1;
   mConfigDesc.Config.ConfigurationValue  = 1;
   mConfigDesc.Config.Configuration       = 4;
@@ -272,23 +344,55 @@ BuildDescriptors (
   mConfigDesc.Interface.DescriptorType   = 4;
   mConfigDesc.Interface.InterfaceNumber  = 0;
   mConfigDesc.Interface.AlternateSetting = 0;
-  mConfigDesc.Interface.NumEndpoints     = 2;
+  mConfigDesc.Interface.NumEndpoints     = 4;
   mConfigDesc.Interface.InterfaceClass    = USB_MS_CLASS;
   mConfigDesc.Interface.InterfaceSubClass = USB_MS_SUBCLASS_SCSI;
-  mConfigDesc.Interface.InterfaceProtocol = USB_MS_PROTOCOL_BOT;
+  mConfigDesc.Interface.InterfaceProtocol = USB_MS_PROTOCOL_UAS;
   mConfigDesc.Interface.Interface        = 5;
-  mConfigDesc.EpIn.Length                = sizeof (USB_ENDPOINT_DESCRIPTOR);
-  mConfigDesc.EpIn.DescriptorType        = 5;
-  mConfigDesc.EpIn.EndpointAddress       = USB_MSC_EP_IN;
-  mConfigDesc.EpIn.Attributes            = 0x02;
-  mConfigDesc.EpIn.MaxPacketSize         = USB_BULK_MAX_PKT;
-  mConfigDesc.EpIn.Interval              = 0;
-  mConfigDesc.EpOut.Length               = sizeof (USB_ENDPOINT_DESCRIPTOR);
-  mConfigDesc.EpOut.DescriptorType       = 5;
-  mConfigDesc.EpOut.EndpointAddress      = USB_MSC_EP_OUT;
-  mConfigDesc.EpOut.Attributes           = 0x02;
-  mConfigDesc.EpOut.MaxPacketSize        = USB_BULK_MAX_PKT;
-  mConfigDesc.EpOut.Interval             = 0;
+  /* 每条 bulk 端点后紧跟 pipe usage 描述符，主机按 bPipeID 识别用途 */
+  mConfigDesc.EpCmd.Length               = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpCmd.DescriptorType       = 5;
+  mConfigDesc.EpCmd.EndpointAddress      = USB_UAS_EP_CMD;
+  mConfigDesc.EpCmd.Attributes           = 0x02;
+  mConfigDesc.EpCmd.MaxPacketSize        = USB_BULK_MAX_PKT;
+  mConfigDesc.EpCmd.Interval             = 0;
+  mConfigDesc.EpCmdPipe.Length           = sizeof (USB_UAS_PIPE_USAGE_DESC);
+  mConfigDesc.EpCmdPipe.DescriptorType   = 0x24;
+  mConfigDesc.EpCmdPipe.PipeId           = USB_UAS_PIPE_CMD;
+  mConfigDesc.EpCmdPipe.Reserved         = 0;
+
+  mConfigDesc.EpStatus.Length            = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpStatus.DescriptorType    = 5;
+  mConfigDesc.EpStatus.EndpointAddress   = USB_UAS_EP_STATUS;
+  mConfigDesc.EpStatus.Attributes        = 0x02;
+  mConfigDesc.EpStatus.MaxPacketSize     = USB_BULK_MAX_PKT;
+  mConfigDesc.EpStatus.Interval          = 0;
+  mConfigDesc.EpStatusPipe.Length        = sizeof (USB_UAS_PIPE_USAGE_DESC);
+  mConfigDesc.EpStatusPipe.DescriptorType = 0x24;
+  mConfigDesc.EpStatusPipe.PipeId        = USB_UAS_PIPE_STATUS;
+  mConfigDesc.EpStatusPipe.Reserved      = 0;
+
+  mConfigDesc.EpDataIn.Length            = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpDataIn.DescriptorType    = 5;
+  mConfigDesc.EpDataIn.EndpointAddress   = USB_UAS_EP_DATA_IN;
+  mConfigDesc.EpDataIn.Attributes        = 0x02;
+  mConfigDesc.EpDataIn.MaxPacketSize     = USB_BULK_MAX_PKT;
+  mConfigDesc.EpDataIn.Interval          = 0;
+  mConfigDesc.EpDataInPipe.Length        = sizeof (USB_UAS_PIPE_USAGE_DESC);
+  mConfigDesc.EpDataInPipe.DescriptorType = 0x24;
+  mConfigDesc.EpDataInPipe.PipeId        = USB_UAS_PIPE_DATA_IN;
+  mConfigDesc.EpDataInPipe.Reserved      = 0;
+
+  mConfigDesc.EpDataOut.Length           = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpDataOut.DescriptorType   = 5;
+  mConfigDesc.EpDataOut.EndpointAddress  = USB_UAS_EP_DATA_OUT;
+  mConfigDesc.EpDataOut.Attributes       = 0x02;
+  mConfigDesc.EpDataOut.MaxPacketSize    = USB_BULK_MAX_PKT;
+  mConfigDesc.EpDataOut.Interval         = 0;
+  mConfigDesc.EpDataOutPipe.Length       = sizeof (USB_UAS_PIPE_USAGE_DESC);
+  mConfigDesc.EpDataOutPipe.DescriptorType = 0x24;
+  mConfigDesc.EpDataOutPipe.PipeId       = USB_UAS_PIPE_DATA_OUT;
+  mConfigDesc.EpDataOutPipe.Reserved     = 0;
 
   SetMem (mStringTable, sizeof (mStringTable), 0);
   mStringTable[0].Length         = 4;
@@ -299,17 +403,23 @@ BuildDescriptors (
   SetStringDesc (&mStringTable[2], L"USB Mass Storage");
   SetStringDesc (&mStringTable[3], L"000000000001");
   SetStringDesc (&mStringTable[4], L"Mass Storage");
-  SetStringDesc (&mStringTable[5], L"BOT Interface");
+  SetStringDesc (&mStringTable[5], L"UAS Interface");
 
   mConfigObjStorage[0].ConfigDesc    = &mConfigDesc.Config;
   mConfigObjStorage[0].ConfigAll     = &mConfigDesc;
   mConfigObjStorage[0].InterfaceObjs = &mInterfaceObjStorage[0];
   mInterfaceObjStorage[0].InterfaceDesc = &mConfigDesc.Interface;
   mInterfaceObjStorage[0].EndpointObjs  = mEndpointObjStorage;
-  mEndpointObjStorage[0].EndpointDesc     = &mConfigDesc.EpIn;
+  mEndpointObjStorage[0].EndpointDesc     = &mConfigDesc.EpCmd;
   mEndpointObjStorage[0].EndpointCompDesc = NULL;
-  mEndpointObjStorage[1].EndpointDesc     = &mConfigDesc.EpOut;
+  mEndpointObjStorage[1].EndpointDesc     = &mConfigDesc.EpStatus;
   mEndpointObjStorage[1].EndpointCompDesc = NULL;
+  mEndpointObjStorage[2].EndpointDesc     = &mConfigDesc.EpDataIn;
+  mEndpointObjStorage[2].EndpointCompDesc = NULL;
+  mEndpointObjStorage[3].EndpointDesc     = &mConfigDesc.EpDataOut;
+  mEndpointObjStorage[3].EndpointCompDesc = NULL;
+  mDataInEp  = &mConfigDesc.EpDataIn;
+  mDataOutEp = &mConfigDesc.EpDataOut;
 
   SetMem (&mDevObj, sizeof (mDevObj), 0);
   mDevObj.DeviceDesc     = &mDeviceDesc;
@@ -417,7 +527,8 @@ RunTick (
 }
 
 static EFI_STATUS
-QueueTx (
+QueueTxEp (
+  IN USB_ENDPOINT_DESCRIPTOR  *Ep,
   IN UINT8   *Buf,
   IN UINT32  Len
   )
@@ -426,7 +537,7 @@ QueueTx (
   EFI_STATUS        St;
 
   SetMem (&Req, sizeof (Req), 0);
-  Req.EndpointInfo.EndpointDesc     = &mConfigDesc.EpIn;
+  Req.EndpointInfo.EndpointDesc     = Ep;
   Req.EndpointInfo.EndpointCompDesc = NULL;
   Req.IoInfo.Buffer                 = Buf;
   Req.IoInfo.Length                 = Len;
@@ -439,7 +550,17 @@ QueueTx (
 }
 
 static EFI_STATUS
-QueueRx (
+QueueTx (
+  IN UINT8   *Buf,
+  IN UINT32  Len
+  )
+{
+  return QueueTxEp (mDataInEp, Buf, Len);
+}
+
+static EFI_STATUS
+QueueRxEp (
+  IN USB_ENDPOINT_DESCRIPTOR  *Ep,
   IN UINT8   *Buf,
   IN UINT32  Len
   )
@@ -448,7 +569,7 @@ QueueRx (
   EFI_STATUS        St;
 
   SetMem (&Req, sizeof (Req), 0);
-  Req.EndpointInfo.EndpointDesc     = &mConfigDesc.EpOut;
+  Req.EndpointInfo.EndpointDesc     = Ep;
   Req.EndpointInfo.EndpointCompDesc = NULL;
   Req.IoInfo.Buffer                 = Buf;
   Req.IoInfo.Length                 = Len;
@@ -458,6 +579,15 @@ QueueRx (
     mXferDone = FALSE;
   }
   return St;
+}
+
+static EFI_STATUS
+QueueRx (
+  IN UINT8   *Buf,
+  IN UINT32  Len
+  )
+{
+  return QueueRxEp (mDataOutEp, Buf, Len);
 }
 
 /* 等待当前 outstanding 传输完成；期间调用 Run 维持事件 timer。
@@ -1045,7 +1175,7 @@ HandleCdb (
 static volatile BOOLEAN mExitRequest;
 static volatile BOOLEAN mPendingExit;
 static volatile UINT32  mIdleFrames;
-static volatile UINT32  mShareOps;      /* 本次共享已处理的 CBW 数 */
+static volatile UINT32  mShareOps;      /* 本次共享已处理的命令数 */
 static volatile BOOLEAN mShareRefresh;  /* 定时器置位，主循环看到才绘制 */
 static volatile UINT32  mSharePhase;    /* 转圈标记相位 */
 static UINT64           mShareLastBytes;/* 上次刷新时的字节数，用来算带宽 */
@@ -1055,6 +1185,7 @@ static VOID EFIAPI ShareTimerNotify (IN EFI_EVENT Event, IN VOID *Context);
 static BOOLEAN CheckExitKey (VOID);
 static VOID    SharingScreenTick (VOID);
 
+#if 0 /* BOT 路径保留备查，当前使用 UasLoop */
 static EFI_STATUS
 BotLoop (
   VOID
@@ -1065,6 +1196,7 @@ BotLoop (
   UINT32       CbwLen;
   UINT32       Residue;
   UINT8        Status;
+  UINT32       T0, T1, T2, T3;
 
   for (;;) {
     if (mExitRequest) {
@@ -1096,6 +1228,7 @@ BotLoop (
     }
 
     /* 接收 CBW */
+    T0 = PmTicks ();
     if (QueueRx (mLowCbw, 512) != EFI_SUCCESS) {
       gBS->Stall (2000);
       mIdleFrames++;
@@ -1111,6 +1244,7 @@ BotLoop (
       /* 短包/无效，忽略 */
       continue;
     }
+    T1 = PmTicks ();
 
     CopyMem (&Cbw, mLowCbw, sizeof (Cbw));
     if (Cbw.Signature != USB_BOT_CBW_SIGNATURE) {
@@ -1120,6 +1254,7 @@ BotLoop (
     mShareOps++;
     Residue = 0;
     Status  = HandleCdb (&Cbw, &Residue);
+    T2 = PmTicks ();
 
     /* 发送 CSW */
     Csw.Signature = USB_BOT_CSW_SIGNATURE;
@@ -1130,6 +1265,283 @@ BotLoop (
     if (QueueTx (mLowCsw, sizeof (Csw)) == EFI_SUCCESS) {
       WaitXferPoll (&CbwLen, 0);
     }
+    T3 = PmTicks ();
+    if (mClockOk) {
+      UINT32 CbwMs  = PmDeltaMs (T0, T1);
+      UINT32 DataMs = PmDeltaMs (T1, T2);
+      UINT32 CswMs  = PmDeltaMs (T2, T3);
+      mStatCount++;
+      mStatCbwSum += CbwMs;   if (CbwMs > mStatCbwMax)   mStatCbwMax = CbwMs;
+      if (CbwMs < mStatCbwMin) mStatCbwMin = CbwMs;
+      mStatDataSum += DataMs; if (DataMs > mStatDataMax) mStatDataMax = DataMs;
+      mStatCswSum += CswMs;   if (CswMs > mStatCswMax)   mStatCswMax = CswMs;
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+#endif
+
+/* ---------------- UAS 主循环 ---------------- */
+
+/* 在 status 管道上发一个 IU 并等主机取走（bulk IN 短包完成） */
+static BOOLEAN
+UasSendIu (
+  IN UINT8   *Buf,
+  IN UINT32  Len
+  )
+{
+  UINT32 Actual;
+
+  if (QueueTxEp (&mConfigDesc.EpStatus, Buf, Len) != EFI_SUCCESS) {
+    return FALSE;
+  }
+  return WaitXferPoll (&Actual, 0);
+}
+
+static VOID
+UasSetTag (
+  IN OUT UINT8  *Tag,
+  IN     UINT16  Value
+  )
+{
+  Tag[0] = (UINT8)(Value >> 8);
+  Tag[1] = (UINT8)(Value & 0xFF);
+}
+
+/* USB2（非 streams）模式：先用 READ_READY / WRITE_READY 通知主机收发数据 */
+static BOOLEAN
+UasSendReady (
+  IN UINT8   IuId,
+  IN UINT16  Tag
+  )
+{
+  UAS_IU_HEADER Iu;
+
+  SetMem (&Iu, sizeof (Iu), 0);
+  Iu.IuId = IuId;
+  UasSetTag (Iu.Tag, Tag);
+  return UasSendIu ((UINT8 *)&Iu, sizeof (Iu));
+}
+
+static BOOLEAN
+UasSendResponse (
+  IN UINT16  Tag,
+  IN UINT8   Code
+  )
+{
+  UAS_RESPONSE_IU Iu;
+
+  SetMem (&Iu, sizeof (Iu), 0);
+  Iu.IuId = UAS_IU_RESPONSE;
+  UasSetTag (Iu.Tag, Tag);
+  Iu.ResponseCode = Code;
+  return UasSendIu ((UINT8 *)&Iu, sizeof (Iu));
+}
+
+/* Status IU：16 字节头；CHECK 时附带 18 字节标准 sense */
+static BOOLEAN
+UasSendStatus (
+  IN UINT16  Tag,
+  IN UINT8   Status
+  )
+{
+  UAS_STATUS_IU Iu;
+  UINT32        Len;
+
+  SetMem (&Iu, sizeof (Iu), 0);
+  Iu.IuId = UAS_IU_STATUS;
+  UasSetTag (Iu.Tag, Tag);
+  Iu.Status = Status;
+  Len = 16;
+  if (Status != SCSI_STATUS_GOOD && mSense.Valid) {
+    Iu.Sense[0] = 0x70;
+    Iu.Sense[2] = mSense.Key;
+    Iu.Sense[7] = 0x0A;
+    Iu.Sense[12] = mSense.Asc;
+    Iu.Sense[13] = mSense.Ascq;
+    PutBe16 (Iu.Len, 18);
+    Len = 16 + 18;
+  }
+  return UasSendIu ((UINT8 *)&Iu, Len);
+}
+
+static UINT32
+UasClampBytes (
+  IN UINT64  Bytes
+  )
+{
+  return (Bytes > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (UINT32)Bytes;
+}
+
+/* Command IU 没有数据长度和方向字段，按 CDB 推导后复用 HandleCdb */
+static VOID
+UasBuildCbw (
+  IN  UAS_COMMAND_IU  *Iu,
+  OUT USB_BOT_CBW     *Cbw,
+  OUT BOOLEAN         *DirIn
+  )
+{
+  UINT8   *Cdb   = Iu->Cdb;
+  UINT8    Opc   = Cdb[0];
+  BOOLEAN  In    = TRUE;
+  UINT32   Bytes = 0;
+  UINT64   Blocks;
+
+  SetMem (Cbw, sizeof (*Cbw), 0);
+  CopyMem (Cbw->CmdBlock, Cdb, sizeof (Cbw->CmdBlock));
+  if ((Iu->Lun[0] | Iu->Lun[1] | Iu->Lun[2] | Iu->Lun[3] |
+       Iu->Lun[4] | Iu->Lun[5] | Iu->Lun[6] | Iu->Lun[7]) != 0) {
+    Cbw->Lun = 1; /* 只支持 LUN 0 */
+  }
+
+  switch (Opc) {
+  case SCSI_INQUIRY:
+    Bytes = ((UINT32)Cdb[3] << 8) | Cdb[4];
+    break;
+  case SCSI_REQUEST_SENSE:
+    Bytes = Cdb[4];
+    break;
+  case SCSI_READ_CAPACITY_10:
+    Bytes = 8;
+    break;
+  case SCSI_READ_CAPACITY_16:
+    Bytes = 32;
+    break;
+  case SCSI_READ_FORMAT_CAPACITIES:
+    Bytes = ((UINT32)Cdb[7] << 8) | Cdb[8];
+    break;
+  case SCSI_MODE_SENSE_6:
+    Bytes = Cdb[4];
+    break;
+  case SCSI_MODE_SENSE_10:
+    Bytes = ((UINT32)Cdb[7] << 8) | Cdb[8];
+    break;
+  case SCSI_REPORT_LUNS:
+    Bytes = ((UINT32)Cdb[6] << 24) | ((UINT32)Cdb[7] << 16) |
+            ((UINT32)Cdb[8] << 8) | Cdb[9];
+    break;
+  case SCSI_READ_10:
+  case SCSI_WRITE_10:
+    In     = (Opc == SCSI_READ_10);
+    Blocks = ((UINT32)Cdb[7] << 8) | Cdb[8];
+    Bytes  = UasClampBytes (Blocks * mBlockSize);
+    break;
+  case SCSI_READ_16:
+  case SCSI_WRITE_16:
+    In     = (Opc == SCSI_READ_16);
+    Blocks = GetBe32 (Cdb + 10);
+    Bytes  = UasClampBytes (Blocks * mBlockSize);
+    break;
+  default:
+    break;
+  }
+
+  Cbw->DataTransferLength = Bytes;
+  Cbw->Flags              = In ? 0x80 : 0x00;
+  *DirIn                  = In;
+}
+
+static EFI_STATUS
+UasLoop (
+  VOID
+  )
+{
+  UAS_COMMAND_IU *Iu  = (UAS_COMMAND_IU *)mLowCbw;
+  UAS_IU_HEADER  *Hdr = (UAS_IU_HEADER *)mLowCbw;
+  USB_BOT_CBW     Cbw;
+  UINT32          CmdLen;
+  UINT32          Residue;
+  UINT8           Status;
+  UINT16          Tag;
+  BOOLEAN         DirIn;
+  UINTN           Tries;
+
+  for (;;) {
+    if (mExitRequest) {
+      mExitRequest = FALSE;
+      return EFI_SUCCESS;
+    }
+
+    if ((mKeyPollTick++ & 0x3F) == 0) {
+      if (CheckExitKey ()) {
+        mExitRequest = TRUE;
+        continue;
+      }
+    }
+
+    SharingScreenTick ();
+
+    if (!mConfigured) {
+      RunTick ();
+      gBS->Stall (2000);
+      mIdleFrames++;
+      continue;
+    }
+
+    /* 接收一条 Command IU（bulk OUT，短包结束） */
+    SetMem (mLowCbw, USB_BULK_MAX_PKT, 0);
+    if (QueueRxEp (&mConfigDesc.EpCmd, mLowCbw, USB_BULK_MAX_PKT) != EFI_SUCCESS) {
+      gBS->Stall (2000);
+      mIdleFrames++;
+      continue;
+    }
+    /* 不能一次阻塞 5 秒等命令：ButtonArrayControl 的长按检测和退出键
+       都依赖主循环持续调用 ReadKeyStroke，这里每 ~16ms 查一次键。 */
+    Tries = 0;
+    for (;;) {
+      if (mXferDone) {
+        break;
+      }
+      RunTick ();
+      gBS->Stall (1000);
+      if (((++Tries) & 0x0F) == 0) {
+        if (CheckExitKey ()) {
+          mExitRequest = TRUE;
+        }
+      }
+      if (mExitRequest || Tries > 5000) {
+        break;
+      }
+    }
+    if (mExitRequest) {
+      mXferDone = FALSE;
+      continue;
+    }
+    if (!mXferDone) {
+      mXferDone = FALSE;
+      mIdleFrames += 500;
+      continue;
+    }
+    CmdLen = mXferLen;
+    mXferDone = FALSE;
+    mIdleFrames = 0;
+    if (CmdLen < sizeof (UAS_IU_HEADER)) {
+      continue;
+    }
+
+    Tag = (UINT16)((Hdr->Tag[0] << 8) | Hdr->Tag[1]);
+
+    if (Hdr->IuId == UAS_IU_COMMAND && CmdLen >= sizeof (UAS_COMMAND_IU)) {
+      mShareOps++;
+      UasBuildCbw (Iu, &Cbw, &DirIn);
+      if (Cbw.DataTransferLength > 0) {
+        if (!UasSendReady (DirIn ? UAS_IU_READ_READY : UAS_IU_WRITE_READY, Tag)) {
+          continue;
+        }
+      }
+      Residue = 0;
+      Status  = HandleCdb (&Cbw, &Residue);
+      UasSendStatus (Tag, Status);
+      continue;
+    }
+
+    if (Hdr->IuId == UAS_IU_TASK_MGMT) {
+      UasSendResponse (Tag, UAS_RC_TMF_FAILED);
+      continue;
+    }
+
+    UasSendResponse (Tag, UAS_RC_INVALID_INFO_UNIT);
   }
 
   return EFI_SUCCESS;
@@ -1289,7 +1701,7 @@ CheckExitKey (
   EFI_INPUT_KEY Key;
 
   if (!ReadUiKey (&Key)) {
-    return FALSE;
+    return (BOOLEAN)(mPendingExit && mIdleFrames > 0);
   }
   if (Key.ScanCode == SCAN_ESC ||
       Key.UnicodeChar == L'q' || Key.UnicodeChar == L'Q') {
@@ -2127,7 +2539,7 @@ ShowMessage (
 
 static CONST CHAR16 mShareSpin[4] = { L'|', L'/', L'-', L'\\' };
 
-/* 500ms 定时器回调：只置刷新标志，绘制始终留在 BOT 主循环里做 */
+/* 500ms 定时器回调：只置刷新标志，绘制始终留在主循环里做 */
 static VOID EFIAPI
 ShareTimerNotify (
   IN EFI_EVENT  Event,
@@ -2181,7 +2593,6 @@ SharingScreenDraw (
   mSharePhase     = 0;
   mShareRefresh   = FALSE;
   mKeyPollTick    = 0;
-
   if (mShareTimer == NULL) {
     St = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
                            ShareTimerNotify, NULL, &mShareTimer);
@@ -2461,7 +2872,7 @@ UefiMain (
 
     mExitRequest = FALSE;
     mPendingExit = FALSE;
-    (VOID)BotLoop ();
+    (VOID)UasLoop ();
     mExitRequest   = FALSE;
     mPendingExit   = FALSE;
     SharingScreenStop ();
