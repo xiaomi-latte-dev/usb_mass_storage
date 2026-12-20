@@ -2152,7 +2152,7 @@ SharingScreenDraw (
     if (EFI_ERROR (St)) {
       mShareTimer = NULL;
     } else {
-      gBS->SetTimer (mShareTimer, TimerPeriodic, 500000);
+      gBS->SetTimer (mShareTimer, TimerPeriodic, 5000000);  /* 500 ms，单位 100ns */
     }
   }
 }
