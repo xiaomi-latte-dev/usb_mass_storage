@@ -61,9 +61,12 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
       CPU 41 C    Battery 76%  3900mV
       =========================================================
       Target: disk #1  58 GB
-      Host connected, 128 commands served |
+      123 cmds, 24.0 MB/s, 12 MB |
       Long-press Volume Up/Down or Power to stop.
 
+- 状态行每 0.5 秒刷新一次（命令数、实时带宽、累计字节），由 500ms 定时器
+  只置刷新标志、绘制仍在 BOT 主循环里做，且只重画这一行，避免拖慢传输：
+  带宽按最近 0.5 秒的字节差换算，刷新间隔内的字节累加只是加法。
 - 共享期间 Host 会枚举到 USB Mass Storage 设备
   （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）。
   长按音量上或音量下（或按电源键）返回菜单：固件 ButtonArrayControl 自己

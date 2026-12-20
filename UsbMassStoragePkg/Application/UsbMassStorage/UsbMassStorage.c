@@ -134,6 +134,7 @@ static UINT8                        *mLowCbw;       /* 512B, <=4GB */
 static UINT8                        *mLowCsw;       /* 512B, <=4GB */
 static UINT8                        *mLowData;      /* mDataChunk + 512, <=4GB */
 static UINT32                       mDataChunk;
+static volatile UINT64              mShareBytes;    /* 本次共享累计传输字节（只做加法） */
 
 static volatile BOOLEAN             mConfigured;
 static volatile BOOLEAN             mXferDone;
@@ -578,6 +579,7 @@ SendReadBlocks (
       return EFI_DEVICE_ERROR;
     }
     TotalSent += Bytes;
+    mShareBytes += Bytes;
     Lba       += Nb;
     Blocks    -= Nb;
   }
@@ -633,6 +635,7 @@ RecvWriteBlocks (
       }
       Lba    += WholeBytes / mBlockSize;
       Total  += Actual;
+      mShareBytes += WholeBytes;
       Remains -= Actual;
     }
   }
@@ -1007,6 +1010,12 @@ static volatile BOOLEAN mExitRequest;
 static volatile BOOLEAN mPendingExit;
 static volatile UINT32  mIdleFrames;
 static volatile UINT32  mShareOps;      /* 本次共享已处理的 CBW 数 */
+static volatile BOOLEAN mShareRefresh;  /* 定时器置位，主循环看到才绘制 */
+static volatile UINT32  mSharePhase;    /* 转圈标记相位 */
+static UINT64           mShareLastBytes;/* 上次刷新时的字节数，用来算带宽 */
+static UINT32           mKeyPollTick;   /* 键盘轮询节流计数 */
+static EFI_EVENT        mShareTimer;    /* 500ms 节拍，回调只置标志，不绘制 */
+static VOID EFIAPI ShareTimerNotify (IN EFI_EVENT Event, IN VOID *Context);
 static BOOLEAN CheckExitKey (VOID);
 static VOID    SharingScreenTick (VOID);
 
@@ -1027,10 +1036,13 @@ BotLoop (
       return EFI_SUCCESS;
     }
 
-    /* 空闲时允许用电源键（或 ESC/q）结束共享、返回菜单 */
-    if (CheckExitKey ()) {
-      mExitRequest = TRUE;
-      continue;
+    /* 空闲时允许用电源键（或 ESC/q）结束共享、返回菜单；
+       键盘轮询有 MMIO 读，每 64 圈查一次，避免拖慢传输 */
+    if ((mKeyPollTick++ & 0x3F) == 0) {
+      if (CheckExitKey ()) {
+        mExitRequest = TRUE;
+        continue;
+      }
     }
 
     SharingScreenTick ();
@@ -2079,15 +2091,29 @@ ShowMessage (
 
 static CONST CHAR16 mShareSpin[4] = { L'|', L'/', L'-', L'\\' };
 
+/* 500ms 定时器回调：只置刷新标志，绘制始终留在 BOT 主循环里做 */
+static VOID EFIAPI
+ShareTimerNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  (VOID)Event;
+  (VOID)Context;
+  mSharePhase++;
+  mShareRefresh = TRUE;
+}
+
 /* 共享开始前先画一次完整画面，避免传数据时整屏全黑 */
 static VOID
 SharingScreenDraw (
   VOID
   )
 {
-  CHAR16  Line[UI_LINE_CHARS];
-  CHAR16  Size[32];
-  UINTN   Idx;
+  CHAR16      Line[UI_LINE_CHARS];
+  CHAR16      Size[32];
+  UINTN       Idx;
+  EFI_STATUS  St;
 
   UiClear ();
   UiPut (0, L"");
@@ -2112,11 +2138,26 @@ SharingScreenDraw (
   UiPut (8, L"");
   UiPut (9, L"  Long-press Volume Up/Down or Power to stop.");
 
-  mShareScreenUp = TRUE;
-  mShareTick     = 0;
+  mShareScreenUp  = TRUE;
+  mShareTick      = 0;
+  mShareBytes     = 0;
+  mShareLastBytes = 0;
+  mSharePhase     = 0;
+  mShareRefresh   = FALSE;
+  mKeyPollTick    = 0;
+
+  if (mShareTimer == NULL) {
+    St = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
+                           ShareTimerNotify, NULL, &mShareTimer);
+    if (EFI_ERROR (St)) {
+      mShareTimer = NULL;
+    } else {
+      gBS->SetTimer (mShareTimer, TimerPeriodic, 500000);
+    }
+  }
 }
 
-/* BOT 循环里每圈调一次：每约 16 圈刷新一行状态和转动的小标记 */
+/* BOT 循环里每圈调一次，但只有定时器置了标志才真正重画一行 */
 static VOID
 SharingScreenTick (
   VOID
@@ -2124,24 +2165,58 @@ SharingScreenTick (
 {
   CHAR16  Line[UI_LINE_CHARS];
   UINT32  Phase;
+  UINT64  Delta;
+  UINT64  Rate10;
 
   if (!mShareScreenUp) {
     return;
   }
   mShareTick++;
-  if ((mShareTick % 16) != 0) {
+  if (mShareTimer == NULL) {
+    /* 定时器创建失败时的退化路径：约每 64 圈刷新一次 */
+    if ((mShareTick & 0x3F) != 0) {
+      return;
+    }
+    mShareRefresh = TRUE;
+  }
+  if (!mShareRefresh) {
     return;
   }
-  Phase = (mShareTick / 16) & 3;
+  mShareRefresh = FALSE;
+
+  Phase = (mShareTimer != NULL) ? ((UINT32)mSharePhase & 3) : ((mShareTick >> 6) & 3);
+
+  Delta           = mShareBytes - mShareLastBytes;
+  mShareLastBytes = mShareBytes;
+  /* 500ms 窗口：每秒字节数 = Delta * 2；保留一位小数的 MB/s = Delta * 20 / 1MB */
+  Rate10          = (Delta * 20) / (1024 * 1024);
+
   if (!mConfigured) {
     UnicodeSPrint (Line, sizeof (Line),
                    L"  Waiting for the host ... %c", mShareSpin[Phase]);
   } else {
     UnicodeSPrint (Line, sizeof (Line),
-                   L"  Host connected, %d commands served %c",
-                   (INT32)mShareOps, mShareSpin[Phase]);
+                   L"  %d cmds, %d.%d MB/s, %d MB %c",
+                   (INT32)mShareOps,
+                   (INT32)(Rate10 / 10), (INT32)(Rate10 % 10),
+                   (INT32)(mShareBytes / (1024 * 1024)),
+                   mShareSpin[Phase]);
   }
   UiPut (7, Line);
+}
+
+/* 结束共享：停掉节拍定时器，避免退出后还在跑 */
+static VOID
+SharingScreenStop (
+  VOID
+  )
+{
+  mShareScreenUp = FALSE;
+  if (mShareTimer != NULL) {
+    gBS->SetTimer (mShareTimer, TimerCancel, 0);
+    gBS->CloseEvent (mShareTimer);
+    mShareTimer = NULL;
+  }
 }
 
 static EFI_STATUS
@@ -2342,7 +2417,7 @@ UefiMain (
 
     St = StartUsb ();
     if (EFI_ERROR (St)) {
-      mShareScreenUp = FALSE;
+      SharingScreenStop ();
       ShowMessage (L"USB start failed.", TRUE);
       StopUsb ();
       continue;
@@ -2353,7 +2428,7 @@ UefiMain (
     (VOID)BotLoop ();
     mExitRequest   = FALSE;
     mPendingExit   = FALSE;
-    mShareScreenUp = FALSE;
+    SharingScreenStop ();
     StopUsb ();
 
     ShowMessage (L"USB sharing stopped.", FALSE);
