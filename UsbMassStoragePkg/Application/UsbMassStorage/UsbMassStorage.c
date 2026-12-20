@@ -369,6 +369,41 @@ BotDataCallback (
 
 /* ---------------- bulk 传输辅助 ---------------- */
 
+/* 固件 UsbDeviceDxe 的 UsbDeviceRun() 在设备 Configured 后不再直接调 ISR，
+   而是创建一个 20ms 的 TPL_NOTIFY 定时器跑 UsbdMonitorEvents()，Run 自身只
+   睡 50us。这使每条 SCSI 命令都要等若干个 20ms 周期（实测约 0.3MB/s）。
+   这里主动触发同一个通知函数：SignalEvent 入队后把 TPL 临时抬到 TPL_NOTIFY
+   再恢复，edk2 的 RestoreTPL 会立刻派发队列里的通知，于是每个等待循环都能
+   以 50us 粒度处理 XDCI 事件。布局取自本机固件反汇编：
+   Signature +0x00, XdciMmioBarAddr +0x08, XdciHandle +0x10,
+   XdciPollTimer +0x18, UsbDevModeProtocol +0x20（mUsb 即 context+0x20）。 */
+#define XDCI_CTX_SIGNATURE  0x55534244U
+
+static VOID
+PumpXdciEvents (
+  VOID
+  )
+{
+  EFI_EVENT  PollEvent;
+  EFI_TPL    OldTpl;
+
+  if (mUsb == NULL) {
+    return;
+  }
+  if (*(UINTN *)((UINT8 *)mUsb - 0x20) != XDCI_CTX_SIGNATURE) {
+    return;
+  }
+  PollEvent = *(EFI_EVENT *)((UINT8 *)mUsb - sizeof (EFI_EVENT));
+  if (PollEvent == NULL) {
+    return;
+  }
+  if (EFI_ERROR (gBS->SignalEvent (PollEvent))) {
+    return;
+  }
+  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
+  gBS->RestoreTPL (OldTpl);
+}
+
 static UINT32
 RunTick (
   VOID
@@ -377,6 +412,7 @@ RunTick (
   UINT32 State = 0;
 
   ((USB_RUN3_FN)mUsb->Run) (mUsb, 1, &State);
+  PumpXdciEvents ();
   return State;
 }
 

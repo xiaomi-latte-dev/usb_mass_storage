@@ -18,6 +18,16 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
   gBS->AllocatePages(AllocateMaxAddress, ..., <= 0xFFFFFFFF) 分配，保证 < 4GB；
 - 每次 bulk 传输限制 1MB 分块，降低突发功耗。
 
+## 传输性能
+
+BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，不再在
+`UsbDeviceRun()` 里直接轮询 XDCI，而是创建一个 20ms 的 TPL_NOTIFY 定时器跑
+`UsbdMonitorEvents()`，`Run` 本身只 `Stall(50us)`。这使每条 SCSI 命令都要等若干个
+20ms 周期，实测只有 0.3 MB/s。本应用从协议指针反推回固件上下文
+（Signature `0x55534244`，`XdciPollTimer` 位于协议指针 -8），在每次等待传输时用
+`gBS->SignalEvent` + 临时 `RaiseTPL(TPL_NOTIFY)` 立刻派发同一个通知函数，把事件
+处理粒度降到 50us 的轮询。若固件布局不符（Signature 不匹配），自动退回原行为。
+
 ## 使用
 把 `USB_Mass_Storage.efi` 放到 ESP（UEFI Shell 里执行即可；改名成
 `\EFI\BOOT\BOOTX64.EFI` 也能被 BDS 直接启动）。启动后是字符界面菜单，
