@@ -4,3 +4,4 @@ edk2/.cache/
 *.pyc
 __pycache__/
 *.efi
+MOK.*

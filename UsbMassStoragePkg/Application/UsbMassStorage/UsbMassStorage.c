@@ -999,7 +999,9 @@ HandleCdb (
 static volatile BOOLEAN mExitRequest;
 static volatile BOOLEAN mPendingExit;
 static volatile UINT32  mIdleFrames;
+static volatile UINT32  mShareOps;      /* 本次共享已处理的 CBW 数 */
 static BOOLEAN CheckExitKey (VOID);
+static VOID    SharingScreenTick (VOID);
 
 static EFI_STATUS
 BotLoop (
@@ -1023,6 +1025,8 @@ BotLoop (
       mExitRequest = TRUE;
       continue;
     }
+
+    SharingScreenTick ();
 
     if (!mConfigured) {
       RunTick ();
@@ -1058,6 +1062,7 @@ BotLoop (
       continue;
     }
 
+    mShareOps++;
     Residue = 0;
     Status  = HandleCdb (&Cbw, &Residue);
 
@@ -1079,7 +1084,7 @@ BotLoop (
 
 #define UI_FRAME_MS            50
 #define UI_REFRESH_FRAMES      10
-#define UI_AUTO_START_SECONDS  20
+#define UI_AUTO_START_SECONDS  5
 #define UI_AUTO_START_FRAMES   (UI_AUTO_START_SECONDS * 1000 / UI_FRAME_MS)
 #define UI_MAX_DISKS           16
 #define UI_LINE_CHARS          128
@@ -1154,6 +1159,10 @@ static UINTN                     mCols;
 static UINTN                     mRows;
 static BOOLEAN                   mUsbBound;
 static BOOLEAN                   mBuffersReady;
+static BOOLEAN                   mAutoStartDisabled;
+static UINTN                     mShareDiskIndex;
+static BOOLEAN                   mShareScreenUp;
+static UINT32                    mShareTick;
 
 static VOID
 FlushInput (
@@ -1565,6 +1574,116 @@ AutoDiskIndex (
   return 0;
 }
 
+/* ---------------- 电量计：LPSS I2C1 (0x92235000) 上的 bq27520 @0x55 ----------------
+ * 寄存器映射取自小米原厂 drivers/power/bq27520_battery.c：
+ *   0x06 TEMP(0.1K) 0x08 VOLT(mV) 0x0A FLAGS 0x10 RC 0x12 FCC
+ *   0x14 CURRENT(s16, 正=充电) 0x16 TTE 0x1E CYCLECNT
+ *   0x20 RSOC(%) 0x2C OPSTATUS 0x2E DESIGNCAP
+ * 控制器时序按 S5Charging 固件的 DW I2C 初始化序列。
+ */
+#define GAUGE_I2C_BASE  ((UINTN)0x92235000)
+#define GAUGE_I2C_ADDR  0x55
+
+static UINT32
+GaugeRd (
+  IN UINT32  Off
+  )
+{
+  return *(volatile UINT32 *)(GAUGE_I2C_BASE + Off);
+}
+
+static VOID
+GaugeWr (
+  IN UINT32  Off,
+  IN UINT32  Val
+  )
+{
+  *(volatile UINT32 *)(GAUGE_I2C_BASE + Off) = Val;
+}
+
+/* 复位并使能控制器，TAR 设为电量计地址 */
+static EFI_STATUS
+GaugeReset (
+  VOID
+  )
+{
+  UINT32 i;
+
+  GaugeWr (0x6c, 0);
+  for (i = 0; i < 200; i++) {
+    if ((GaugeRd (0x9c) & 0x01) == 0) {
+      break;
+    }
+    gBS->Stall (10);
+  }
+  for (i = 0; (i < 16) && ((GaugeRd (0x70) & 0x08) != 0); i++) {
+    (VOID)GaugeRd (0x10);
+  }
+  (VOID)GaugeRd (0x54);
+  (VOID)GaugeRd (0x5c);
+  (VOID)GaugeRd (0x60);
+  (VOID)GaugeRd (0x64);
+  GaugeWr (0x14, 0x28f);
+  GaugeWr (0x18, 0x2ba);
+  GaugeWr (0x1c, 0x71);
+  GaugeWr (0x20, 0xce);
+  GaugeWr (0x7c, 6);
+  GaugeWr (0x94, 6);
+  GaugeWr (0x30, 0);
+  GaugeWr (0x04, GAUGE_I2C_ADDR);
+  GaugeWr (0x38, 0);
+  GaugeWr (0x3c, 0);
+  GaugeWr (0x00, 0x65);
+  GaugeWr (0x6c, 1);
+  for (i = 0; i < 200; i++) {
+    if ((GaugeRd (0x9c) & 0x01) != 0) {
+      return EFI_SUCCESS;
+    }
+    gBS->Stall (10);
+  }
+  return EFI_DEVICE_ERROR;
+}
+
+/* 读一个标准命令（2 字节小端）：先 RESTART 写命令码，再连续读两字节 */
+static EFI_STATUS
+GaugeRead2 (
+  IN  UINT8   Reg,
+  OUT UINT16  *Val
+  )
+{
+  UINT32 i;
+  UINT8  B0;
+  UINT8  B1;
+
+  *Val = 0;
+  i    = 0;
+  for (; (i < 16) && ((GaugeRd (0x70) & 0x08) != 0); i++) {
+    (VOID)GaugeRd (0x10);
+  }
+  (VOID)GaugeRd (0x54);
+  if ((GaugeRd (0x70) & 0x02) == 0) {
+    return EFI_NOT_READY;
+  }
+  GaugeWr (0x10, 0x400 | Reg);
+  GaugeWr (0x10, 0x100);
+  GaugeWr (0x10, 0x300);
+  for (i = 0; i < 2000; i++) {
+    if ((GaugeRd (0x34) & 0x40) != 0) {
+      (VOID)GaugeRd (0x80);
+      (VOID)GaugeRd (0x54);
+      return EFI_DEVICE_ERROR;
+    }
+    if ((GaugeRd (0x78) >= 2) && (GaugeRd (0x74) == 0)) {
+      B0   = (UINT8)GaugeRd (0x10);
+      B1   = (UINT8)GaugeRd (0x10);
+      *Val = (UINT16)B0 | ((UINT16)B1 << 8);
+      return EFI_SUCCESS;
+    }
+    gBS->Stall (10);
+  }
+  return EFI_TIMEOUT;
+}
+
 /* CPU 温度：Cherry Trail 走 CPUID.06H DTS + MSR 0x19C，TjMax 按 coretemp 表取 90C */
 static VOID
 ReadSystemStatus (
@@ -1586,7 +1705,27 @@ ReadSystemStatus (
     mStatus.TempValid = TRUE;
   }
 
-  if (mCharging != NULL) {
+  if (!EFI_ERROR (GaugeReset ())) {
+    UINT16 V;
+
+    if (!EFI_ERROR (GaugeRead2 (0x20, &V)) && (V <= 100)) {
+      mStatus.BatValid            = TRUE;
+      mStatus.BatCapacityReadable = TRUE;
+      mStatus.BatPercent          = (UINT8)V;
+    }
+    if (!EFI_ERROR (GaugeRead2 (0x08, &V))) {
+      mStatus.BatVoltageMv = V;
+    }
+    if (!EFI_ERROR (GaugeRead2 (0x0a, &V)) && ((V & BIT0) == 0)) {
+      UINT16 Cur;
+
+      if (!EFI_ERROR (GaugeRead2 (0x14, &Cur)) && ((INT16)Cur > 50)) {
+        mStatus.ChargerPresent = TRUE;
+      }
+    }
+  }
+
+  if (!mStatus.BatValid && (mCharging != NULL)) {
     BATTERY_INFO      Info;
     BOOLEAN           Present     = FALSE;
     BOOLEAN           Valid       = FALSE;
@@ -1631,11 +1770,11 @@ RenderStatusLine (
       UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery %d%%  %dmV%s",
                      Temp, (INT32)mStatus.BatPercent,
                      (INT32)mStatus.BatVoltageMv,
-                     mStatus.ChargerPresent ? L"  [AC]" : L"");
+                     mStatus.ChargerPresent ? L"  CHG" : L"");
     } else {
       UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery --   %dmV%s",
                      Temp, (INT32)mStatus.BatVoltageMv,
-                     mStatus.ChargerPresent ? L"  [AC]" : L"");
+                     mStatus.ChargerPresent ? L"  CHG" : L"");
     }
   } else {
     UnicodeSPrint (Line, sizeof (Line), L"  %s    Battery --", Temp);
@@ -1711,7 +1850,9 @@ RenderMainMenu (
   UiPut (Row, L"");
   UiPut (Row + 1, L"  ---------------------------------------------------------");
   UiPut (Row + 2, L"  Volume Up/Down: move    Power button: select");
-  if (SecondsLeft > 0) {
+  if (mAutoStartDisabled) {
+    UiPut (Row + 3, L"");
+  } else if (SecondsLeft > 0) {
     UnicodeSPrint (Line, sizeof (Line), L"  Auto start in %d s",
                    (INT32)SecondsLeft);
     UiPut (Row + 3, Line);
@@ -1805,7 +1946,7 @@ RunMainMenu (
 {
   UINTN          Sel       = 0;
   UINTN          Frame     = 0;
-  UINTN          Countdown = UI_AUTO_START_FRAMES;
+  UINTN          Countdown = mAutoStartDisabled ? 0 : UI_AUTO_START_FRAMES;
   UINTN          LastSec   = 0xFFFFFFFF;
   UINTN          Sec;
   UINTN          CountRow  = 6 + MENU_ACT_COUNT + 3;
@@ -1839,7 +1980,7 @@ RunMainMenu (
           RenderStatusLine (3);
         }
       }
-      if (Sec != LastSec) {
+      if (!mAutoStartDisabled && (Sec != LastSec)) {
         if (Sec > 0) {
           UnicodeSPrint (Line, sizeof (Line), L"  Auto start in %d s",
                          (INT32)Sec);
@@ -1852,8 +1993,10 @@ RunMainMenu (
     }
 
     if (ReadUiKey (&Key)) {
-      Countdown = UI_AUTO_START_FRAMES;
-      NeedFull  = TRUE;
+      /* 任何按键都取消自动启动 */
+      mAutoStartDisabled = TRUE;
+      Countdown          = 0;
+      NeedFull           = TRUE;
       if (IsUpKey (&Key)) {
         Sel = (Sel + MENU_ACT_COUNT - 1) % MENU_ACT_COUNT;
       } else if (IsDownKey (&Key)) {
@@ -1923,6 +2066,75 @@ ShowMessage (
     gBS->Stall (1500000);
   }
   UiClear ();
+}
+
+/* ---------------- 共享中画面 ---------------- */
+
+static CONST CHAR16 mShareSpin[4] = { L'|', L'/', L'-', L'\\' };
+
+/* 共享开始前先画一次完整画面，避免传数据时整屏全黑 */
+static VOID
+SharingScreenDraw (
+  VOID
+  )
+{
+  CHAR16  Line[UI_LINE_CHARS];
+  CHAR16  Size[32];
+  UINTN   Idx;
+
+  UiClear ();
+  UiPut (0, L"");
+  UiPutColor (1, L"  MiPad2 USB Mass Storage", UI_TITLE_COLOR);
+  RenderStatusLine (2);
+  UiPut (3, L"  =========================================================");
+  UiPut (4, L"");
+
+  Idx = (mShareDiskIndex < mDiskCount) ? mShareDiskIndex : 0;
+  if (mDiskCount > 0) {
+    FormatSize (mDisks[Idx].SizeBytes, Size, 32);
+    UnicodeSPrint (Line, sizeof (Line), L"  Target: disk #%d  %s%s",
+                   (INT32)(Idx + 1), Size,
+                   mDisks[Idx].ReadOnly ? L"  (read-only)" : L"");
+  } else {
+    UnicodeSPrint (Line, sizeof (Line), L"  Target: none");
+  }
+  UiPut (5, Line);
+
+  UiPut (6, L"");
+  UiPut (7, L"  Waiting for the host ...");
+  UiPut (8, L"");
+  UiPut (9, L"  Long-press Volume Up/Down or Power to stop.");
+
+  mShareScreenUp = TRUE;
+  mShareTick     = 0;
+}
+
+/* BOT 循环里每圈调一次：每约 16 圈刷新一行状态和转动的小标记 */
+static VOID
+SharingScreenTick (
+  VOID
+  )
+{
+  CHAR16  Line[UI_LINE_CHARS];
+  UINT32  Phase;
+
+  if (!mShareScreenUp) {
+    return;
+  }
+  mShareTick++;
+  if ((mShareTick % 16) != 0) {
+    return;
+  }
+  Phase = (mShareTick / 16) & 3;
+  if (!mConfigured) {
+    UnicodeSPrint (Line, sizeof (Line),
+                   L"  Waiting for the host ... %c", mShareSpin[Phase]);
+  } else {
+    UnicodeSPrint (Line, sizeof (Line),
+                   L"  Host connected, %d commands served %c",
+                   (INT32)mShareOps, mShareSpin[Phase]);
+  }
+  UiPut (7, Line);
 }
 
 static EFI_STATUS
@@ -2019,6 +2231,8 @@ StartUsb (
   mBotReset   = FALSE;
   mXferDone   = FALSE;
   mIdleFrames = 0;
+  mShareOps   = 0;
+  mShareTick  = 0;
   ClearSense ();
 
   return mUsb->Connect (mUsb);
@@ -2101,10 +2315,11 @@ UefiMain (
       continue;
     }
     if (mDiskChoice == 0) {
-      St = UseDiskEntry (&mDisks[AutoDiskIndex ()]);
+      mShareDiskIndex = AutoDiskIndex ();
     } else {
-      St = UseDiskEntry (&mDisks[mDiskChoice - 1]);
+      mShareDiskIndex = mDiskChoice - 1;
     }
+    St = UseDiskEntry (&mDisks[mShareDiskIndex]);
     if (EFI_ERROR (St)) {
       ShowMessage (L"No suitable disk found.", TRUE);
       continue;
@@ -2115,11 +2330,12 @@ UefiMain (
       continue;
     }
 
-    ShowMessage (L"USB sharing started.\n  Long-press Volume Up/Down or press Power to return.",
-                 FALSE);
+    /* 先画共享画面：传输期间不会整屏全黑 */
+    SharingScreenDraw ();
 
     St = StartUsb ();
     if (EFI_ERROR (St)) {
+      mShareScreenUp = FALSE;
       ShowMessage (L"USB start failed.", TRUE);
       StopUsb ();
       continue;
@@ -2128,8 +2344,9 @@ UefiMain (
     mExitRequest = FALSE;
     mPendingExit = FALSE;
     (VOID)BotLoop ();
-    mExitRequest = FALSE;
-    mPendingExit = FALSE;
+    mExitRequest   = FALSE;
+    mPendingExit   = FALSE;
+    mShareScreenUp = FALSE;
     StopUsb ();
 
     ShowMessage (L"USB sharing stopped.", FALSE);

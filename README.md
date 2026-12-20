@@ -26,7 +26,7 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 
     MiPad2 USB Mass Storage
     =========================================================
-    CPU 48 C    Battery 76% (3.9 V)
+    CPU 48 C    Battery 76%  3900mV
     =========================================================
 
     > Start USB sharing
@@ -36,17 +36,35 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 
     ---------------------------------------------------------
     Volume Up/Down: move    Power button: select
-    Auto start in 20 s
+    Auto start in 5 s
 
 - 音量键上下移动，电源键确认。固件 ButtonArrayControl 把音量键上报为
   `SCAN_UP` / `SCAN_DOWN`，电源键上报为 `CHAR_CARRIAGE_RETURN`（回车）。
   串口/键盘环境里 w/s/回车 同样可用。
 - 状态行显示 CPU 温度与电池：温度读 MSR_IA32_THERM_STATUS(0x19C) 的
   readout 位段，TjMax 取 90 °C（Cherry Trail / Air-Mont，需 CPUID.6:EAX[0]
-  指示 DTS 支持）；电池走固件 ChargingAppletProtocol 的 GetBatteryInfo。
-  协议或硬件不可用时显示 `--`。
+  指示 DTS 支持）；电量走 I2C1（LPSS 00:18.1，MMIO 0x92235000）上地址 0x55
+  的 bq27520 电量计：0x20 RSOC 百分比、0x08 电压 mV、0x06 温度、0x0A FLAGS、
+  0x14 电流（s16，正=充电，用来显示 CHG）。寄存器映射与小米原厂
+  drivers/power/bq27520_battery.c 一致（RSOC=0x20、OPSTATUS=0x2C、
+  DESIGNCAP=0x2E；注意 0x2C 不是电量）。这颗电量计的容量学习已经失效，
+  0x10 RC / 0x12 FCC 会读到很小的值（例如 27 mAh），所以只取 RSOC 百分比，
+  不做 mAh 换算。固件 ChargingAppletProtocol 的 GetBatteryInfo 在 OSID=1
+  的启动路径下返回 Device Error，只作为 RSOC 读不到时的兜底。都不可用时
+  显示 `--`。
 - Target disk 可选自动（枚举顺序上的第一块内置盘，跳过可移动盘）或列出的具体磁盘。
-- 20 秒无操作自动开始共享。共享期间 Host 会枚举到 USB Mass Storage 设备
+- 5 秒无操作自动开始共享；按任意键（音量上/下或电源键）就取消自动启动，
+- 之后停在菜单不再自己开跑。共享期间屏幕不会全黑，会显示当前目标盘、
+- 主机是否已经枚举、已处理的命令数和一个转动的指示符：
+
+      MiPad2 USB Mass Storage
+      CPU 41 C    Battery 76%  3900mV
+      =========================================================
+      Target: disk #1  58 GB
+      Host connected, 128 commands served |
+      Long-press Volume Up/Down or Power to stop.
+
+- 共享期间 Host 会枚举到 USB Mass Storage 设备
   （VID 0x0525 / PID 0xA4A5，厂商字符串 MiPad2，产品名 USB Mass Storage）。
   长按音量上或音量下（或按电源键）返回菜单：固件 ButtonArrayControl 自己
   把长按音量上映射成 SCAN_ESC、长按音量下映射成 0x0D（与电源键同码），
