@@ -11,7 +11,9 @@ UAS（USB Attached SCSI）方式暴露给 USB Host。
 - 走 UAS（接口 class 8 / subclass 6 / protocol 0x62，4 条 bulk 管道）：
   命令用 tag 标识、主机不必等 CSW 就能继续排下一条，USB 2.0 上同样支持
   （Linux USB2 下 qdepth 为 32，Windows 8 及以上也支持 USB2 UAS）。
-  原来的 BOT 实现保留在源码中（`#if 0`）备查。
+  接口提供两个 alternate setting：alt 0 是 BOT（protocol 0x50，端点
+  0x81/0x02），alt 1 是 UAS（0x62，端点 0x01/0x82/0x83/0x04）。
+  原来的 BOT 数据处理保留在源码中（`#if 0`）备查。
 
 ## 4GB 以下 DMA 约束
 BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh 恒为 0，
@@ -32,9 +34,28 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
 
 ### UAS
 
-- 描述符：接口协议 0x62，4 条 bulk 端点（CMD 0x01 OUT、STATUS 0x82 IN、
-  DATA_IN 0x83 IN、DATA_OUT 0x04 OUT），每个端点后跟 4 字节 pipe usage
-  描述符（bPipeID 1/2/3/4）。
+- 描述符：接口 class 8 / subclass 6，alt 0 = BOT（0x50，2 条 bulk 端点
+  0x81/0x02），alt 1 = UAS（0x62，4 条 bulk 端点：CMD 0x01 OUT、
+  STATUS 0x82 IN、DATA_IN 0x83 IN、DATA_OUT 0x04 OUT），每个 UAS 端点后跟
+  4 字节 pipe usage 描述符（bPipeID 1/2/3/4）。bcdUSB 必须保持 0x0200：
+  固件不支持 BOS 描述符（UsbdSetupHdlr 的 BOS 分支包在 SUPPORT_SUPER_SPEED
+  里），写 0x0210 会被 Windows 8.1+ 要求 GetDescriptor(BOS)，失败后连设备
+  描述符都读不过（抓包里表现为 SET_ADDRESS 后 GET_DESCRIPTOR 返回 0x80000300）。
+  Windows 的 uaspstor 要求
+  UAS 接口位于 alt 1（只给单 alt 0x62 时 Windows 读完描述符后不会发
+  SET_CONFIGURATION）。
+- 模式由菜单的 `USB mode` 选择，默认 UAS，可切到传统 BOT（Legacy BOT）。
+  描述符按模式裁剪：
+  - UAS：alt 0 BOT + alt 1 UAS，wTotalLength=85；固件接口对象 NumEndpoints=6，
+    6 条端点（BOT 的 0x81/0x02 和 UAS 的 0x01/0x82/0x83/0x04）都使能。
+  - 传统 BOT：只给 alt 0 BOT，wTotalLength=32；固件接口对象 NumEndpoints=2，
+    只使能 BOT 的 2 条端点（0x81/0x02）。
+  固件不支持 SET_INTERFACE，也收不到主机选 alt 的通知。UAS 模式配置完成后，
+  在 Command 端点挂 RX 等第一条 Command IU，同时监听 EP0 的 BOT class 请求
+  （usbstor 的 GET_MAX_LUN / BULK_ONLY_RESET）：哪个事件先到就按哪套协议走，
+  不设固定超时（主机可能晚很久才接上线）。共享界面第 8 行显示当前协议。
+  Windows 在 bcdUSB 0x0200 下只会选 alt 0 的 BOT，所以 Windows 走的是 BOT；
+  Linux 的 uas 驱动选 alt 1，走 UAS。
 - USB 2.0（非 streams）流程：收 Command IU → 有数据阶段时先在 status 管道发
   READ_READY / WRITE_READY（4 字节）→ 数据收发（复用原 BOT 的 SCSI 处理）→
   发 Status IU（16 字节头；CHECK 时附 18 字节 sense）。
@@ -55,6 +76,7 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
 
     > Start USB sharing
       Target disk: Auto (64 MB)
+      USB mode: UAS
       Reboot
       Power off
 

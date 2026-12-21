@@ -41,7 +41,12 @@ static EFI_GUID gChargingAppletProtocolGuid = CHARGING_APPLET_PROTOCOL_GUID;
 
 #define USB_MS_CLASS            0x08
 #define USB_MS_SUBCLASS_SCSI    0x06
+#define USB_MS_PROTOCOL_BOT     0x50
 #define USB_MS_PROTOCOL_UAS     0x62
+
+/* 菜单里可选的共享协议；默认 UAS，传统就是 BOT */
+#define USB_SHARE_MODE_UAS      0
+#define USB_SHARE_MODE_BOT      1
 
 /* UAS 四条 bulk 管道（pipe usage 描述符里的 bPipeID） */
 #define USB_UAS_PIPE_CMD        1
@@ -53,6 +58,9 @@ static EFI_GUID gChargingAppletProtocolGuid = CHARGING_APPLET_PROTOCOL_GUID;
 #define USB_UAS_EP_STATUS       0x82   /* bulk IN ：Status/Response/Ready IU */
 #define USB_UAS_EP_DATA_IN      0x83   /* bulk IN ：读数据 */
 #define USB_UAS_EP_DATA_OUT     0x04   /* bulk OUT：写数据 */
+/* 备用 alt 0 的 BOT 端点（Windows 要求 UAS 设备同时提供 BOT 回退） */
+#define USB_BOT_EP_IN           0x81   /* bulk IN */
+#define USB_BOT_EP_OUT          0x02   /* bulk OUT */
 #define USB_EP0_MAX_PKT         64
 #define USB_BULK_MAX_PKT        512
 
@@ -112,7 +120,10 @@ typedef struct {
 
 typedef struct {
   USB_CONFIG_DESCRIPTOR    Config;
-  USB_INTERFACE_DESCRIPTOR Interface;
+  USB_INTERFACE_DESCRIPTOR InterfaceBot;    /* alt 0：BOT（0x50），主机回退用 */
+  USB_ENDPOINT_DESCRIPTOR  EpBotIn;
+  USB_ENDPOINT_DESCRIPTOR  EpBotOut;
+  USB_INTERFACE_DESCRIPTOR InterfaceUas;    /* alt 1：UAS（0x62） */
   USB_ENDPOINT_DESCRIPTOR  EpCmd;
   USB_UAS_PIPE_USAGE_DESC  EpCmdPipe;
   USB_ENDPOINT_DESCRIPTOR  EpStatus;
@@ -122,6 +133,16 @@ typedef struct {
   USB_ENDPOINT_DESCRIPTOR  EpDataOut;
   USB_UAS_PIPE_USAGE_DESC  EpDataOutPipe;
 } UAS_CONFIG_DESC;
+typedef CHAR8 UAS_CONFIG_DESC_SIZE_CHECK[sizeof (UAS_CONFIG_DESC) == 85 ? 1 : -1];
+
+/* 传统 BOT 模式只暴露 alt 0 的 BOT 接口（9+9+7+7 = 32 字节） */
+typedef struct {
+  USB_CONFIG_DESCRIPTOR    Config;
+  USB_INTERFACE_DESCRIPTOR InterfaceBot;
+  USB_ENDPOINT_DESCRIPTOR  EpBotIn;
+  USB_ENDPOINT_DESCRIPTOR  EpBotOut;
+} BOT_CONFIG_DESC;
+typedef CHAR8 BOT_CONFIG_DESC_SIZE_CHECK[sizeof (BOT_CONFIG_DESC) == 32 ? 1 : -1];
 
 /* UAS Information Unit 定义（大端），取自 Linux include/linux/usb/uas.h */
 #define UAS_IU_COMMAND          0x01
@@ -191,11 +212,12 @@ static EFI_USB_DEVICE_MODE_PROTOCOL *mUsb;
 static USB_DEVICE_OBJ               mDevObj;
 static USB_DEVICE_CONFIG_OBJ        mConfigObjStorage[1];
 static USB_DEVICE_INTERFACE_OBJ     mInterfaceObjStorage[1];
-static USB_DEVICE_ENDPOINT_OBJ      mEndpointObjStorage[4];
+static USB_DEVICE_ENDPOINT_OBJ      mEndpointObjStorage[6];
 static USB_DEVICE_DESCRIPTOR        mDeviceDesc;
 static UAS_CONFIG_DESC              mConfigDesc;
-static USB_ENDPOINT_DESCRIPTOR      *mDataInEp;   /* 数据阶段 IN 端点（BOT=EpIn，UAS=EpDataIn） */
-static USB_ENDPOINT_DESCRIPTOR      *mDataOutEp;  /* 数据阶段 OUT 端点 */
+/* 交给固件 UsbdSetConfig 的接口描述符：按菜单模式使其只使能当前协议的端点
+   （固件无 SET_INTERFACE，且只按 InterfaceDesc->NumEndpoints 遍历） */
+static USB_INTERFACE_DESCRIPTOR     mEnableInterfaceDesc;
 static USB_STRING_DESCRIPTOR        mStringTable[6];
 
 static EFI_BLOCK_IO_PROTOCOL        *mBlockIo;
@@ -207,6 +229,27 @@ static UINT8                        *mLowCsw;       /* 512B, <=4GB */
 static UINT8                        *mLowData;      /* mDataChunk + 512, <=4GB */
 static UINT32                       mDataChunk;
 static volatile UINT64              mShareBytes;    /* 本次共享累计传输字节（只做加法） */
+
+/* 诊断用：枚举阶段的 class 请求与最后一条 SCSI 命令，显示在共享界面上 */
+static volatile UINT32              mSetupCount;
+static volatile UINT32              mLastSetupType;
+static volatile UINT32              mLastSetupReq;
+static volatile UINT32              mLastSetupVal;
+static volatile UINT32              mLastSetupIdx;
+static volatile UINT32              mLastCmdOp;
+static volatile UINT32              mLastCmdTag;
+
+#define USB_XFER_MODE_BOT       1
+#define USB_XFER_MODE_UAS       2
+static volatile UINT32              mXferMode;       /* 当前共享走 BOT 还是 UAS */
+static UINT32                       mShareMode;      /* 菜单选定的协议：UAS / 传统 BOT */
+/* UAS 模式下 Windows 的 usbstor 会按 alt 0 发 GET_MAX_LUN / BULK_ONLY_RESET，
+   这两个 class 请求是 BOT 的明确标志，收到就说明主机放弃了 alt 1 的 UAS。 */
+static volatile BOOLEAN             mBotClassSeen;
+/* 每次 SET_CONFIGURATION 加一；主机换到另一台机器重新枚举时能立刻发现。
+   注意：固件只在配置完成后才回调 ConfigCallback，总线复位本身没有回调，
+   所以用 SET_CONFIGURATION 的次数变化来发现重新枚举。 */
+static volatile UINT32              mConfigSeq;
 
 static volatile BOOLEAN             mConfigured;
 static volatile BOOLEAN             mXferDone;
@@ -321,6 +364,9 @@ BuildDescriptors (
   SetMem (&mDeviceDesc, sizeof (mDeviceDesc), 0);
   mDeviceDesc.Length            = sizeof (USB_DEVICE_DESCRIPTOR);
   mDeviceDesc.DescriptorType    = 1;
+  /* 固件 UsbdSetupHdlr 不支持 BOS 描述符（BOS 分支包在 SUPPORT_SUPER_SPEED 里），
+     不能声明 USB 2.1（0x0210）：Windows 8.1+ 会要求 GetDescriptor(BOS)，
+     校验失败后连设备描述符都读不过。保持 USB 2.0（0x0200）即可。 */
   mDeviceDesc.BcdUSB            = 0x0200;
   mDeviceDesc.MaxPacketSize0    = USB_EP0_MAX_PKT;
   mDeviceDesc.IdVendor          = 0x0525;
@@ -337,18 +383,43 @@ BuildDescriptors (
   mConfigDesc.Config.TotalLength         = sizeof (UAS_CONFIG_DESC);
   mConfigDesc.Config.NumInterfaces       = 1;
   mConfigDesc.Config.ConfigurationValue  = 1;
-  mConfigDesc.Config.Configuration       = 4;
+  mConfigDesc.Config.Configuration       = 0;
   mConfigDesc.Config.Attributes          = 0x80;
-  mConfigDesc.Config.MaxPower            = 0x32;
-  mConfigDesc.Interface.Length           = sizeof (USB_INTERFACE_DESCRIPTOR);
-  mConfigDesc.Interface.DescriptorType   = 4;
-  mConfigDesc.Interface.InterfaceNumber  = 0;
-  mConfigDesc.Interface.AlternateSetting = 0;
-  mConfigDesc.Interface.NumEndpoints     = 4;
-  mConfigDesc.Interface.InterfaceClass    = USB_MS_CLASS;
-  mConfigDesc.Interface.InterfaceSubClass = USB_MS_SUBCLASS_SCSI;
-  mConfigDesc.Interface.InterfaceProtocol = USB_MS_PROTOCOL_UAS;
-  mConfigDesc.Interface.Interface        = 5;
+  mConfigDesc.Config.MaxPower            = 0xFA;
+  /* alt 0：BOT 回退接口（Windows 要求 UAS 设备同时提供 0x50 的 BOT alt） */
+  mConfigDesc.InterfaceBot.Length            = sizeof (USB_INTERFACE_DESCRIPTOR);
+  mConfigDesc.InterfaceBot.DescriptorType    = 4;
+  mConfigDesc.InterfaceBot.InterfaceNumber   = 0;
+  mConfigDesc.InterfaceBot.AlternateSetting  = 0;
+  /* alt 0 始终是 2 条端点的 BOT 接口：UAS 模式沿用商用 UAS 盘的布局
+     （alt 0 BOT + alt 1 UAS），传统模式则只暴露 alt 0 这一段（32 字节）。 */
+  mConfigDesc.InterfaceBot.NumEndpoints      = 2;
+  mConfigDesc.InterfaceBot.InterfaceClass    = USB_MS_CLASS;
+  mConfigDesc.InterfaceBot.InterfaceSubClass = USB_MS_SUBCLASS_SCSI;
+  mConfigDesc.InterfaceBot.InterfaceProtocol = USB_MS_PROTOCOL_BOT;
+  mConfigDesc.InterfaceBot.Interface         = 0;
+  mConfigDesc.EpBotIn.Length            = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpBotIn.DescriptorType    = 5;
+  mConfigDesc.EpBotIn.EndpointAddress   = USB_BOT_EP_IN;
+  mConfigDesc.EpBotIn.Attributes        = 0x02;
+  mConfigDesc.EpBotIn.MaxPacketSize     = USB_BULK_MAX_PKT;
+  mConfigDesc.EpBotIn.Interval          = 0;
+  mConfigDesc.EpBotOut.Length           = sizeof (USB_ENDPOINT_DESCRIPTOR);
+  mConfigDesc.EpBotOut.DescriptorType   = 5;
+  mConfigDesc.EpBotOut.EndpointAddress  = USB_BOT_EP_OUT;
+  mConfigDesc.EpBotOut.Attributes       = 0x02;
+  mConfigDesc.EpBotOut.MaxPacketSize    = USB_BULK_MAX_PKT;
+  mConfigDesc.EpBotOut.Interval         = 0;
+  /* alt 1：UAS 接口（0x62） */
+  mConfigDesc.InterfaceUas.Length            = sizeof (USB_INTERFACE_DESCRIPTOR);
+  mConfigDesc.InterfaceUas.DescriptorType    = 4;
+  mConfigDesc.InterfaceUas.InterfaceNumber   = 0;
+  mConfigDesc.InterfaceUas.AlternateSetting  = 1;
+  mConfigDesc.InterfaceUas.NumEndpoints      = 4;
+  mConfigDesc.InterfaceUas.InterfaceClass    = USB_MS_CLASS;
+  mConfigDesc.InterfaceUas.InterfaceSubClass = USB_MS_SUBCLASS_SCSI;
+  mConfigDesc.InterfaceUas.InterfaceProtocol = USB_MS_PROTOCOL_UAS;
+  mConfigDesc.InterfaceUas.Interface         = 0;
   /* 每条 bulk 端点后紧跟 pipe usage 描述符，主机按 bPipeID 识别用途 */
   mConfigDesc.EpCmd.Length               = sizeof (USB_ENDPOINT_DESCRIPTOR);
   mConfigDesc.EpCmd.DescriptorType       = 5;
@@ -394,6 +465,16 @@ BuildDescriptors (
   mConfigDesc.EpDataOutPipe.PipeId       = USB_UAS_PIPE_DATA_OUT;
   mConfigDesc.EpDataOutPipe.Reserved     = 0;
 
+  /* 详细描述符按菜单选定的模式拼装：
+     - 传统 BOT：只给 alt 0，2 条端点，wTotalLength=32
+     - UAS：alt 0 BOT（2 条端点）+ alt 1 UAS（4 条端点），wTotalLength=85 */
+  if (mShareMode == USB_SHARE_MODE_BOT) {
+    mConfigDesc.InterfaceBot.NumEndpoints = 2;
+    mConfigDesc.Config.TotalLength        = sizeof (BOT_CONFIG_DESC);
+  } else {
+    mConfigDesc.Config.TotalLength        = sizeof (UAS_CONFIG_DESC);
+  }
+
   SetMem (mStringTable, sizeof (mStringTable), 0);
   mStringTable[0].Length         = 4;
   mStringTable[0].DescriptorType = 3;
@@ -401,25 +482,54 @@ BuildDescriptors (
   CopyMem (mStringTable[0].LangID, &Lang, 2);
   SetStringDesc (&mStringTable[1], L"MiPad2");
   SetStringDesc (&mStringTable[2], L"USB Mass Storage");
-  SetStringDesc (&mStringTable[3], L"000000000001");
+  /* 两种模式用不同序列号：Windows 按序列号缓存设备实例和驱动绑定，
+     共用同一个序列号时切模式后可能沿用旧的 usbstor 绑定。 */
+  SetStringDesc (&mStringTable[3],
+                 (mShareMode == USB_SHARE_MODE_BOT) ? L"000000000003"
+                                                    : L"000000000002");
   SetStringDesc (&mStringTable[4], L"Mass Storage");
   SetStringDesc (&mStringTable[5], L"UAS Interface");
 
+  /* 固件不支持 SET_INTERFACE：给它的接口对象决定 SET_CONFIGURATION 时使能
+     哪些端点。
+     - 传统 BOT：2 条 BOT 端点
+     - UAS：6 条全部使能。Windows 在 bcdUSB=0x0200 下会忽略 alt 1、按 alt 0
+       的 BOT 发命令；Linux 才选 alt 1 的 UAS。应用层靠配置后的 class 请求
+       判断，但端点必须先把 6 条都使能，否则 Windows 的 BOT 会失败。 */
+  SetMem (&mEnableInterfaceDesc, sizeof (mEnableInterfaceDesc), 0);
+  mEnableInterfaceDesc.Length            = sizeof (USB_INTERFACE_DESCRIPTOR);
+  mEnableInterfaceDesc.DescriptorType    = 4;
+  mEnableInterfaceDesc.InterfaceNumber   = 0;
+  mEnableInterfaceDesc.AlternateSetting  = (mShareMode == USB_SHARE_MODE_BOT) ? 0 : 1;
+  mEnableInterfaceDesc.NumEndpoints      = (mShareMode == USB_SHARE_MODE_BOT) ? 2 : 6;
+  mEnableInterfaceDesc.InterfaceClass    = USB_MS_CLASS;
+  mEnableInterfaceDesc.InterfaceSubClass = USB_MS_SUBCLASS_SCSI;
+  mEnableInterfaceDesc.InterfaceProtocol = (mShareMode == USB_SHARE_MODE_BOT) ?
+                                           USB_MS_PROTOCOL_BOT : USB_MS_PROTOCOL_UAS;
   mConfigObjStorage[0].ConfigDesc    = &mConfigDesc.Config;
-  mConfigObjStorage[0].ConfigAll     = &mConfigDesc;
+  mConfigObjStorage[0].ConfigAll     = (VOID *)&mConfigDesc;
   mConfigObjStorage[0].InterfaceObjs = &mInterfaceObjStorage[0];
-  mInterfaceObjStorage[0].InterfaceDesc = &mConfigDesc.Interface;
+  mInterfaceObjStorage[0].InterfaceDesc = &mEnableInterfaceDesc;
   mInterfaceObjStorage[0].EndpointObjs  = mEndpointObjStorage;
-  mEndpointObjStorage[0].EndpointDesc     = &mConfigDesc.EpCmd;
-  mEndpointObjStorage[0].EndpointCompDesc = NULL;
-  mEndpointObjStorage[1].EndpointDesc     = &mConfigDesc.EpStatus;
-  mEndpointObjStorage[1].EndpointCompDesc = NULL;
-  mEndpointObjStorage[2].EndpointDesc     = &mConfigDesc.EpDataIn;
-  mEndpointObjStorage[2].EndpointCompDesc = NULL;
-  mEndpointObjStorage[3].EndpointDesc     = &mConfigDesc.EpDataOut;
-  mEndpointObjStorage[3].EndpointCompDesc = NULL;
-  mDataInEp  = &mConfigDesc.EpDataIn;
-  mDataOutEp = &mConfigDesc.EpDataOut;
+  if (mShareMode == USB_SHARE_MODE_BOT) {
+    mEndpointObjStorage[0].EndpointDesc     = &mConfigDesc.EpBotIn;
+    mEndpointObjStorage[0].EndpointCompDesc = NULL;
+    mEndpointObjStorage[1].EndpointDesc     = &mConfigDesc.EpBotOut;
+    mEndpointObjStorage[1].EndpointCompDesc = NULL;
+  } else {
+    mEndpointObjStorage[0].EndpointDesc     = &mConfigDesc.EpBotIn;
+    mEndpointObjStorage[0].EndpointCompDesc = NULL;
+    mEndpointObjStorage[1].EndpointDesc     = &mConfigDesc.EpBotOut;
+    mEndpointObjStorage[1].EndpointCompDesc = NULL;
+    mEndpointObjStorage[2].EndpointDesc     = &mConfigDesc.EpCmd;
+    mEndpointObjStorage[2].EndpointCompDesc = NULL;
+    mEndpointObjStorage[3].EndpointDesc     = &mConfigDesc.EpStatus;
+    mEndpointObjStorage[3].EndpointCompDesc = NULL;
+    mEndpointObjStorage[4].EndpointDesc     = &mConfigDesc.EpDataIn;
+    mEndpointObjStorage[4].EndpointCompDesc = NULL;
+    mEndpointObjStorage[5].EndpointDesc     = &mConfigDesc.EpDataOut;
+    mEndpointObjStorage[5].EndpointCompDesc = NULL;
+  }
 
   SetMem (&mDevObj, sizeof (mDevObj), 0);
   mDevObj.DeviceDesc     = &mDeviceDesc;
@@ -436,7 +546,12 @@ BotConfigCallback (
   IN UINT8  CfgVal
   )
 {
+  /* 新的 SET_CONFIGURATION：清除上一轮主机的协议标记，之后主机若走 BOT
+     会在 SetupCallback 里重新把 mBotClassSeen 置起来。 */
+  mBotClassSeen = FALSE;
+  mBotReset     = FALSE;
   mConfigured = TRUE;
+  mConfigSeq++;
   return EFI_SUCCESS;
 }
 
@@ -447,14 +562,21 @@ BotSetupCallback (
   IN USB_DEVICE_IO_INFO      *IoInfo
   )
 {
+  mSetupCount++;
+  mLastSetupType = CtrlRequest->RequestType;
+  mLastSetupReq  = CtrlRequest->Request;
+  mLastSetupVal  = CtrlRequest->Value;
+  mLastSetupIdx  = CtrlRequest->Index;
   if ((CtrlRequest->RequestType & 0x60) == 0x20) { /* class */
     if (CtrlRequest->Request == USB_BOT_RESET_REQUEST) {
       mBotReset    = TRUE;
+      mBotClassSeen = TRUE;
       IoInfo->Length = 0;
       return EFI_SUCCESS;
     }
     if (CtrlRequest->Request == USB_BOT_GETLUN_REQUEST &&
         (CtrlRequest->RequestType & USB_RT_TX_DIR_D_TO_H)) {
+      mBotClassSeen = TRUE;
       if (IoInfo->Buffer != NULL) {
         ((UINT8 *)IoInfo->Buffer)[0] = 0;
         IoInfo->Length = 1;
@@ -472,12 +594,44 @@ BotDataCallback (
   IN EFI_USB_DEVICE_XFER_INFO  *XferInfo
   )
 {
+  UINT32 Ep  = XferInfo->EndpointNum;
+  UINT32 Dir = XferInfo->EndpointDir ? 1 : 0;
+
+  /* 只接受当前模式下会用到的端点，其它端点上残留的请求即使完成也忽略 */
+  if (mXferMode == USB_XFER_MODE_BOT) {
+    if (!((Ep == 1 && Dir == 1) || (Ep == 2 && Dir == 0))) {
+      return EFI_SUCCESS;
+    }
+  } else if (mXferMode == USB_XFER_MODE_UAS) {
+    if (!((Ep == 1 && Dir == 0) || (Ep == 2 && Dir == 1) ||
+          (Ep == 3 && Dir == 1) || (Ep == 4 && Dir == 0))) {
+      return EFI_SUCCESS;
+    }
+  }
   mXferLen  = XferInfo->Length;
   mXferDone = TRUE;
   return EFI_SUCCESS;
 }
 
 /* ---------------- bulk 传输辅助 ---------------- */
+
+/* BOT 的 CBW/CSW 走 alt 0 的 0x02 OUT / 0x81 IN，UAS 的数据阶段走
+   0x04 OUT / 0x83 IN，状态管道有独立的 0x82 IN。主数据方向由协议模式决定。 */
+static USB_ENDPOINT_DESCRIPTOR *
+ActiveDataInEp (
+  VOID
+  )
+{
+  return (mXferMode == USB_XFER_MODE_BOT) ? &mConfigDesc.EpBotIn : &mConfigDesc.EpDataIn;
+}
+
+static USB_ENDPOINT_DESCRIPTOR *
+ActiveDataOutEp (
+  VOID
+  )
+{
+  return (mXferMode == USB_XFER_MODE_BOT) ? &mConfigDesc.EpBotOut : &mConfigDesc.EpDataOut;
+}
 
 /* 固件 UsbDeviceDxe 的 UsbDeviceRun() 在设备 Configured 后不再直接调 ISR，
    而是创建一个 20ms 的 TPL_NOTIFY 定时器跑 UsbdMonitorEvents()，Run 自身只
@@ -555,7 +709,7 @@ QueueTx (
   IN UINT32  Len
   )
 {
-  return QueueTxEp (mDataInEp, Buf, Len);
+  return QueueTxEp (ActiveDataInEp (), Buf, Len);
 }
 
 static EFI_STATUS
@@ -587,7 +741,7 @@ QueueRx (
   IN UINT32  Len
   )
 {
-  return QueueRxEp (mDataOutEp, Buf, Len);
+  return QueueRxEp (ActiveDataOutEp (), Buf, Len);
 }
 
 /* 等待当前 outstanding 传输完成；期间调用 Run 维持事件 timer。
@@ -1184,10 +1338,14 @@ static EFI_EVENT        mShareTimer;    /* 500ms 节拍，回调只置标志，�
 static VOID EFIAPI ShareTimerNotify (IN EFI_EVENT Event, IN VOID *Context);
 static BOOLEAN CheckExitKey (VOID);
 static VOID    SharingScreenTick (VOID);
+static EFI_STATUS UasLoop (IN BOOLEAN HaveFirstCmd);
 
-#if 0 /* BOT 路径保留备查，当前使用 UasLoop */
+/* 共享主循环：按菜单选定的协议进入对应循环；主机重新枚举（比如 Linux 上
+   拔下插到 Windows）后，固件会再次回调 ConfigCallback，mConfigured 被清掉
+   再由新主机的 SET_CONFIGURATION 置起来——这里用它重新判断这次主机选哪套
+   协议，让 UAS->BOT 的切换也能正常工作。 */
 static EFI_STATUS
-BotLoop (
+ShareLoop (
   VOID
   )
 {
@@ -1196,9 +1354,110 @@ BotLoop (
   UINT32       CbwLen;
   UINT32       Residue;
   UINT8        Status;
-  UINT32       T0, T1, T2, T3;
+  UINT32       SeenSeq;
 
+  mIdleFrames = 0;
+  mXferDone   = FALSE;
+  /* 本轮会话（本次 SET_CONFIGURATION）的序号。
+     每次主机重新枚举，ConfigCallback 会把 mConfigSeq 加一，循环里检测
+     到序号变化就回到顶部重新判断协议。 */
+  while (TRUE) {
+    if (mShareMode == USB_SHARE_MODE_BOT) {
+      mXferMode = USB_XFER_MODE_BOT;
+    } else {
+      /* UAS 菜单模式：先等新主机的配置完成（无超时，主机晚接也行）。 */
+      mXferMode = USB_XFER_MODE_UAS;
+      while (!mConfigured) {
+        if (mExitRequest) {
+          mExitRequest = FALSE;
+          return EFI_SUCCESS;
+        }
+        if ((mKeyPollTick++ & 0x3F) == 0) {
+          if (CheckExitKey ()) {
+            mExitRequest = FALSE;
+            return EFI_SUCCESS;
+          }
+        }
+        RunTick ();
+        SharingScreenTick ();
+        gBS->Stall (1000);
+        mIdleFrames++;
+      }
+
+      /* 配置完成后事件驱动：在 UAS Command 端点挂 RX 等第一条 Command IU，
+         同时监听 EP0 的 BOT class 请求（Windows 的 usbstor 会发
+         GET_MAX_LUN / BULK_ONLY_RESET）。谁先到就按谁走，无固定超时。 */
+      if (mBotClassSeen) {
+        mXferMode = USB_XFER_MODE_BOT;
+        mIdleFrames = 0;
+        mXferDone   = FALSE;
+      } else {
+        SetMem (mLowCbw, USB_BULK_MAX_PKT, 0);
+        mXferDone = FALSE;
+        while (QueueRxEp (&mConfigDesc.EpCmd, mLowCbw, USB_BULK_MAX_PKT) != EFI_SUCCESS) {
+          if (mBotClassSeen) {
+            mXferMode = USB_XFER_MODE_BOT;
+            mIdleFrames = 0;
+            break;
+          }
+          if (mExitRequest) {
+            mExitRequest = FALSE;
+            return EFI_SUCCESS;
+          }
+          if ((mKeyPollTick++ & 0x3F) == 0 && CheckExitKey ()) {
+            mExitRequest = FALSE;
+            return EFI_SUCCESS;
+          }
+          RunTick ();
+          SharingScreenTick ();
+          gBS->Stall (1000);
+          mIdleFrames++;
+        }
+        if (mXferMode == USB_XFER_MODE_UAS) {
+          for (;;) {
+            if (mExitRequest) {
+              mExitRequest = FALSE;
+              return EFI_SUCCESS;
+            }
+            if ((mKeyPollTick++ & 0x3F) == 0 && CheckExitKey ()) {
+              mExitRequest = FALSE;
+              return EFI_SUCCESS;
+            }
+            if (mBotClassSeen) {
+              mXferMode = USB_XFER_MODE_BOT;
+              mIdleFrames = 0;
+              mXferDone   = FALSE;
+              break;
+            }
+            if (mXferDone) {
+              /* 收到第一条 UAS Command IU，mLowCbw/mXferLen 保留给它处理 */
+              mIdleFrames = 0;
+              break;
+            }
+            RunTick ();
+            SharingScreenTick ();
+            gBS->Stall (1000);
+            mIdleFrames++;
+          }
+          if (mXferMode == USB_XFER_MODE_UAS && mXferDone) {
+            SeenSeq = mConfigSeq;
+            if (UasLoop (TRUE) != EFI_ABORTED) {
+              return EFI_SUCCESS;
+            }
+            /* UAS 循环发现主机重新枚举并改走 BOT：回到 ShareLoop 顶部重试 */
+            continue;
+          }
+        }
+      }
+    }
+
+    /* ---- BOT 模式主循环 ---- */
+    SeenSeq = mConfigSeq;
   for (;;) {
+    if (mConfigSeq != SeenSeq) {
+      /* 主机重新枚举：回到顶部重新判断协议（Windows 走 BOT，Linux 走 UAS） */
+      break;
+    }
     if (mExitRequest) {
       mExitRequest = FALSE;
       return EFI_SUCCESS;
@@ -1228,8 +1487,7 @@ BotLoop (
     }
 
     /* 接收 CBW */
-    T0 = PmTicks ();
-    if (QueueRx (mLowCbw, 512) != EFI_SUCCESS) {
+    if (QueueRxEp (&mConfigDesc.EpBotOut, mLowCbw, 512) != EFI_SUCCESS) {
       gBS->Stall (2000);
       mIdleFrames++;
       continue;
@@ -1244,7 +1502,6 @@ BotLoop (
       /* 短包/无效，忽略 */
       continue;
     }
-    T1 = PmTicks ();
 
     CopyMem (&Cbw, mLowCbw, sizeof (Cbw));
     if (Cbw.Signature != USB_BOT_CBW_SIGNATURE) {
@@ -1252,9 +1509,10 @@ BotLoop (
     }
 
     mShareOps++;
+    mLastCmdOp  = Cbw.CmdBlock[0];
+    mLastCmdTag = (UINT32)Cbw.Tag;
     Residue = 0;
     Status  = HandleCdb (&Cbw, &Residue);
-    T2 = PmTicks ();
 
     /* 发送 CSW */
     Csw.Signature = USB_BOT_CSW_SIGNATURE;
@@ -1262,25 +1520,13 @@ BotLoop (
     Csw.DataResidue = Residue;
     Csw.CmdStatus = (Status == SCSI_STATUS_GOOD) ? 0 : 1;
     CopyMem (mLowCsw, &Csw, sizeof (Csw));
-    if (QueueTx (mLowCsw, sizeof (Csw)) == EFI_SUCCESS) {
+    if (QueueTxEp (&mConfigDesc.EpBotIn, mLowCsw, sizeof (Csw)) == EFI_SUCCESS) {
       WaitXferPoll (&CbwLen, 0);
-    }
-    T3 = PmTicks ();
-    if (mClockOk) {
-      UINT32 CbwMs  = PmDeltaMs (T0, T1);
-      UINT32 DataMs = PmDeltaMs (T1, T2);
-      UINT32 CswMs  = PmDeltaMs (T2, T3);
-      mStatCount++;
-      mStatCbwSum += CbwMs;   if (CbwMs > mStatCbwMax)   mStatCbwMax = CbwMs;
-      if (CbwMs < mStatCbwMin) mStatCbwMin = CbwMs;
-      mStatDataSum += DataMs; if (DataMs > mStatDataMax) mStatDataMax = DataMs;
-      mStatCswSum += CswMs;   if (CswMs > mStatCswMax)   mStatCswMax = CswMs;
     }
   }
 
-  return EFI_SUCCESS;
+  }  /* while (TRUE) */
 }
-#endif
 
 /* ---------------- UAS 主循环 ---------------- */
 
@@ -1444,7 +1690,7 @@ UasBuildCbw (
 
 static EFI_STATUS
 UasLoop (
-  VOID
+  IN BOOLEAN  HaveFirstCmd
   )
 {
   UAS_COMMAND_IU *Iu  = (UAS_COMMAND_IU *)mLowCbw;
@@ -1456,6 +1702,12 @@ UasLoop (
   UINT16          Tag;
   BOOLEAN         DirIn;
   UINTN           Tries;
+  BOOLEAN         Pending;
+  UINT32          StartSeq;
+
+  /* 探测阶段已经把第一条 Command IU 收进 mLowCbw 并置了 mXferDone */
+  Pending = HaveFirstCmd;
+  StartSeq = mConfigSeq;
 
   for (;;) {
     if (mExitRequest) {
@@ -1478,40 +1730,59 @@ UasLoop (
       mIdleFrames++;
       continue;
     }
-
-    /* 接收一条 Command IU（bulk OUT，短包结束） */
-    SetMem (mLowCbw, USB_BULK_MAX_PKT, 0);
-    if (QueueRxEp (&mConfigDesc.EpCmd, mLowCbw, USB_BULK_MAX_PKT) != EFI_SUCCESS) {
-      gBS->Stall (2000);
-      mIdleFrames++;
-      continue;
+    /* 主机换到另一台机器后重新枚举：重新 SET_CONFIGURATION 会让序号变化，
+       此时按新主机的协议重新判断（Linux->Windows 时必须切回 BOT）。 */
+    if (mConfigSeq != StartSeq) {
+      /* ConfigCallback 已经清掉 mBotClassSeen 并加了序号；
+         交回 ShareLoop 顶部按新主机的行为重新判断协议。 */
+      mXferDone = FALSE;
+      return EFI_ABORTED;
     }
-    /* 不能一次阻塞 5 秒等命令：ButtonArrayControl 的长按检测和退出键
-       都依赖主循环持续调用 ReadKeyStroke，这里每 ~16ms 查一次键。 */
-    Tries = 0;
-    for (;;) {
-      if (mXferDone) {
-        break;
+
+    if (Pending) {
+      Pending = FALSE;
+    } else {
+      /* 接收一条 Command IU（bulk OUT，短包结束） */
+      SetMem (mLowCbw, USB_BULK_MAX_PKT, 0);
+      if (QueueRxEp (&mConfigDesc.EpCmd, mLowCbw, USB_BULK_MAX_PKT) != EFI_SUCCESS) {
+        gBS->Stall (2000);
+        mIdleFrames++;
+        continue;
       }
-      RunTick ();
-      gBS->Stall (1000);
-      if (((++Tries) & 0x0F) == 0) {
-        if (CheckExitKey ()) {
-          mExitRequest = TRUE;
+      /* 不能一次阻塞 5 秒等命令：ButtonArrayControl 的长按检测和退出键
+         都依赖主循环持续调用 ReadKeyStroke，这里每 ~16ms 查一次键。 */
+      Tries = 0;
+      for (;;) {
+        if (mXferDone) {
+          break;
+        }
+        if (mConfigSeq != StartSeq) {
+          break;
+        }
+        RunTick ();
+        gBS->Stall (1000);
+        if (((++Tries) & 0x0F) == 0) {
+          if (CheckExitKey ()) {
+            mExitRequest = TRUE;
+          }
+        }
+        if (mExitRequest || Tries > 5000) {
+          break;
         }
       }
-      if (mExitRequest || Tries > 5000) {
-        break;
+      if (mExitRequest) {
+        mXferDone = FALSE;
+        continue;
       }
-    }
-    if (mExitRequest) {
-      mXferDone = FALSE;
-      continue;
-    }
-    if (!mXferDone) {
-      mXferDone = FALSE;
-      mIdleFrames += 500;
-      continue;
+      if (mConfigSeq != StartSeq) {
+        mXferDone = FALSE;
+        return EFI_ABORTED;
+      }
+      if (!mXferDone) {
+        mXferDone = FALSE;
+        mIdleFrames += 500;
+        continue;
+      }
     }
     CmdLen = mXferLen;
     mXferDone = FALSE;
@@ -1524,6 +1795,8 @@ UasLoop (
 
     if (Hdr->IuId == UAS_IU_COMMAND && CmdLen >= sizeof (UAS_COMMAND_IU)) {
       mShareOps++;
+      mLastCmdOp  = Iu->Cdb[0];
+      mLastCmdTag = Tag;
       UasBuildCbw (Iu, &Cbw, &DirIn);
       if (Cbw.DataTransferLength > 0) {
         if (!UasSendReady (DirIn ? UAS_IU_READ_READY : UAS_IU_WRITE_READY, Tag)) {
@@ -1568,7 +1841,7 @@ UasLoop (
 #define UI_FONT_H              16
 #define UI_SCALE               2
 #define UI_CONTENT_COLS        60
-#define UI_MAIN_ROWS           13
+#define UI_MAIN_ROWS           15
 
 #include "Font8x16.h"
 
@@ -1593,6 +1866,7 @@ static const UINT32 mUiPalette[16] = {
 typedef enum {
   MENU_ACT_START = 0,
   MENU_ACT_DISK,
+  MENU_ACT_MODE,
   MENU_ACT_REBOOT,
   MENU_ACT_POWEROFF,
   MENU_ACT_COUNT
@@ -2300,6 +2574,10 @@ RenderMainMenu (
                        L"  %s Target disk: Auto", Mark);
       }
       break;
+    case MENU_ACT_MODE:
+      UnicodeSPrint (Line, sizeof (Line), L"  %s USB mode: %s", Mark,
+                     (mShareMode == USB_SHARE_MODE_BOT) ? L"Legacy BOT" : L"UAS");
+      break;
     case MENU_ACT_REBOOT:
       UnicodeSPrint (Line, sizeof (Line), L"  %s Reboot", Mark);
       break;
@@ -2476,6 +2754,10 @@ RunMainMenu (
           }
           FlushInput ();
           NeedClear = TRUE;
+        } else if (Sel == MENU_ACT_MODE) {
+          mShareMode = (mShareMode == USB_SHARE_MODE_BOT) ?
+                       USB_SHARE_MODE_UAS : USB_SHARE_MODE_BOT;
+          NeedFull = TRUE;
         } else {
           return (MENU_ACTION)Sel;
         }
@@ -2553,6 +2835,24 @@ ShareTimerNotify (
 }
 
 /* 共享开始前先画一次完整画面，避免传数据时整屏全黑 */
+/* 读固件的 XDCI 轮询定时器句柄：非 NULL 表示固件认为设备已进入 Configured 状态 */
+static UINTN
+SharePollTimerState (
+  VOID
+  )
+{
+  EFI_EVENT  Poll;
+
+  if (mUsb == NULL) {
+    return 0;
+  }
+  if (*(UINTN *)((UINT8 *)mUsb - 0x20) != XDCI_CTX_SIGNATURE) {
+    return 2;
+  }
+  Poll = *(EFI_EVENT *)((UINT8 *)mUsb - sizeof (EFI_EVENT));
+  return (Poll != NULL) ? 1 : 0;
+}
+
 static VOID
 SharingScreenDraw (
   VOID
@@ -2583,8 +2883,20 @@ SharingScreenDraw (
 
   UiPut (6, L"");
   UiPut (7, L"  Waiting for the host ...");
-  UiPut (8, L"");
+  UnicodeSPrint (Line, sizeof (Line), L"  Protocol: %s",
+                 (mXferMode == USB_XFER_MODE_BOT) ? L"BOT" : L"UAS");
+  UiPut (8, Line);
   UiPut (9, L"  Long-press Volume Up/Down or Power to stop.");
+
+  UnicodeSPrint (Line, sizeof (Line), L"  Setups: %d  type %02x req %02x",
+                 (INT32)mSetupCount, (UINTN)mLastSetupType, (UINTN)mLastSetupReq);
+  UiPut (10, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  v%04x i%04x  CDB %02x tag %d",
+                 (UINTN)mLastSetupVal, (UINTN)mLastSetupIdx, (UINTN)mLastCmdOp, (INT32)mLastCmdTag);
+  UiPut (11, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  XDCI timer %d  Cfg %d",
+                 (UINTN)SharePollTimerState (), (INT32)(mConfigured ? 1 : 0));
+  UiPut (12, Line);
 
   mShareScreenUp  = TRUE;
   mShareTick      = 0;
@@ -2650,6 +2962,20 @@ SharingScreenTick (
                    mShareSpin[Phase]);
   }
   UiPut (7, Line);
+
+  UnicodeSPrint (Line, sizeof (Line), L"  Protocol: %s",
+                 (mXferMode == USB_XFER_MODE_BOT) ? L"BOT" : L"UAS");
+  UiPut (8, Line);
+
+  UnicodeSPrint (Line, sizeof (Line), L"  Setups: %d  type %02x req %02x",
+                 (INT32)mSetupCount, (UINTN)mLastSetupType, (UINTN)mLastSetupReq);
+  UiPut (10, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  v%04x i%04x  CDB %02x tag %d",
+                 (UINTN)mLastSetupVal, (UINTN)mLastSetupIdx, (UINTN)mLastCmdOp, (INT32)mLastCmdTag);
+  UiPut (11, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  XDCI timer %d  Cfg %d",
+                 (UINTN)SharePollTimerState (), (INT32)(mConfigured ? 1 : 0));
+  UiPut (12, Line);
 }
 
 /* 结束共享：停掉节拍定时器，避免退出后还在跑 */
@@ -2744,6 +3070,14 @@ StartUsb (
     return St;
   }
 
+  /* 描述符和固件端点对象依赖菜单选定的模式，而 mBuffersReady 之后
+     PrepareBuffers 不会重跑，所以每次 StartUsb 都按当前模式重建。 */
+  BuildDescriptors ();
+  /* BuildDescriptors 会清零 mDevObj，这里把三个回调补回去 */
+  mDevObj.ConfigCallback = BotConfigCallback;
+  mDevObj.SetupCallback  = BotSetupCallback;
+  mDevObj.DataCallback   = BotDataCallback;
+
   if (!mUsbBound) {
     St = mUsb->InitXdci (mUsb);
     if (EFI_ERROR (St) && St != EFI_ALREADY_STARTED) {
@@ -2759,6 +3093,8 @@ StartUsb (
   mConfigured = FALSE;
   mBotReset   = FALSE;
   mXferDone   = FALSE;
+  mXferMode   = (mShareMode == USB_SHARE_MODE_BOT) ?
+                USB_XFER_MODE_BOT : USB_XFER_MODE_UAS;
   mIdleFrames = 0;
   mShareOps   = 0;
   mShareTick  = 0;
@@ -2816,6 +3152,7 @@ UefiMain (
 
   mDiskCount  = 0;
   mDiskChoice = 0;
+  mShareMode  = USB_SHARE_MODE_UAS;   /* 默认 UAS，可在菜单里切到传统 BOT */
   EnumerateDisks ();
 
   for (;;) {
@@ -2872,7 +3209,7 @@ UefiMain (
 
     mExitRequest = FALSE;
     mPendingExit = FALSE;
-    (VOID)UasLoop ();
+    (VOID)ShareLoop ();
     mExitRequest   = FALSE;
     mPendingExit   = FALSE;
     SharingScreenStop ();
