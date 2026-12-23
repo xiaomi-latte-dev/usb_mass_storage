@@ -129,6 +129,8 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
   （`grub_acpi_halt`）一致。另外关机前会先 `SetWatchdogTimer(0,0,0,NULL)`。
   没有 USB Device Mode 协议的环境（如 QEMU）下菜单仍可用，Start 会给出提示；
   在 OVMF/QEMU 里选 Power off 会让虚拟机直接断电退出，可以拿来做回归。
+  这条坑的完整记录（根因反汇编、本机 FADT/DSDT 数值、AML `_S5` 解析要点）见
+  `../xiaomi-latte-docs/uefi-acpi-shutdown.md`。
 
 ### 显示
 菜单不走 ConOut，而是直接操作 GOP：8x16 点阵按 2 倍放大逐像素绘制到
