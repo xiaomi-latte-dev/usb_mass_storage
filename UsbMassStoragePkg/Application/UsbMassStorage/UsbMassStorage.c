@@ -2088,6 +2088,54 @@ UiGopInit (
   mGopWidth  = mGop->Mode->Info->HorizontalResolution;
   mGopHeight = mGop->Mode->Info->VerticalResolution;
 
+  //
+  // 重新设置一次当前模式，让硬件视频状态与 GOP 报告保持一致：
+  // GRUB gfxterm 切换分辨率后，GOP 可能仍报 1280x800 而硬件实际是
+  // 800x600，直接按报告尺寸 Blt 会花屏。
+  //
+  if (!EFI_ERROR (mGop->SetMode (mGop, mGop->Mode->Mode))) {
+    mGopWidth  = mGop->Mode->Info->HorizontalResolution;
+    mGopHeight = mGop->Mode->Info->VerticalResolution;
+  }
+
+  //
+  // 若当前模式放不下界面（固件默认模式过小），
+  // 在固件支持的模式里挑一个最大的合规模式切过去。
+  //
+  if (mGopWidth < (UI_CONTENT_COLS + 4) * UI_FONT_W ||
+      mGopHeight < (UI_MAIN_ROWS + 2) * UI_FONT_H) {
+    UINT32                               Mode;
+    UINT32                               MaxMode;
+    UINTN                                Size;
+    UINTN                                Best       = 0;
+    UINT32                               BestPixels = 0;
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
+
+    MaxMode = mGop->Mode->MaxMode;
+    for (Mode = 0; Mode < MaxMode; Mode++) {
+      if (EFI_ERROR (mGop->QueryMode (mGop, Mode, &Size, &Info))) {
+        continue;
+      }
+      if (Info->HorizontalResolution < (UI_CONTENT_COLS + 4) * UI_FONT_W ||
+          Info->VerticalResolution < (UI_MAIN_ROWS + 2) * UI_FONT_H) {
+        continue;
+      }
+      if ((UINT32)Info->HorizontalResolution * Info->VerticalResolution <=
+          BestPixels) {
+        continue;
+      }
+      Best       = Mode;
+      BestPixels = (UINT32)Info->HorizontalResolution *
+                   Info->VerticalResolution;
+    }
+    if (BestPixels != 0 && Best != mGop->Mode->Mode) {
+      if (!EFI_ERROR (mGop->SetMode (mGop, (UINT32)Best))) {
+        mGopWidth  = mGop->Mode->Info->HorizontalResolution;
+        mGopHeight = mGop->Mode->Info->VerticalResolution;
+      }
+    }
+  }
+
   for (Scale = UI_SCALE; Scale >= 1; Scale--) {
     mCellW = UI_FONT_W * Scale;
     mCellH = UI_FONT_H * Scale;
