@@ -160,6 +160,50 @@ fedoraca 会替我们校验 grub 的签名。
 文件、close，之后才 open(O_TRUNC) 写回，签名追加 2288 字节），但脚本仍写到同目录
 临时文件再 mv：签名中途失败或断电时，原产物不会被截成半个文件。
 
+## 启动盘（efi.img）
+
+    ./scripts/make_efi_img.sh --key-dir ../xiaomi-latte-flash_tools/device_files
+    ./scripts/make_efi_img.sh -k ../xiaomi-latte-flash_tools/device_files --disk
+
+生成 FAT32 的 `efi.img`（默认 64M），里面是：
+
+    /EFI/BOOT/BOOTX64.EFI   Fedora shim（微软签名，Secure Boot 打开也能过）
+    /EFI/BOOT/mmx64.efi     MOK 管理器，shim 验 grub 签名失败时拉起它导证书
+    /EFI/BOOT/grubx64.efi   上游 grub-mkstandalone 现场生成，用本仓库 MOK 签名
+    /grub.cfg               grub 菜单（timeout=5，链式加载下面这些）
+    /USB_Mass_Storage.efi   本程序
+    /setup_var.efi          datasone 的 setup_var 0.3.1，用来切 OTG（Setup:0x2a2）
+    /MOK.cer                本仓库 MOK 证书（DER），mmx64 从这里“Enroll key from disk”
+
+菜单项：USB Mass Storage UEFI / enable OTG / disable OTG / reboot / shutdown /
+UEFI Firmware Setup（`fwsetup`，直接进固件 setup）。
+
+要点：
+
+- shim 用 Fedora 官方那份（证书链挂在微软 db 上），但它的 fedoraca 只认 Fedora
+  签的 grub，所以 grub 不用 Fedora 的，改用上游 grub-mkstandalone 现场生成再用
+  本仓库 MOK 签名。MOK 已导入就直接进菜单；没导入则 shim 验签失败，自动拉起
+  mmx64.efi 让用户导入证书——这正是要的效果。
+- 三个被链式加载的二进制（grubx64.efi、USB_Mass_Storage.efi、setup_var.efi）
+  脚本都会用 `scripts/sign.sh` 补签，缺 MOK 密钥时只警告。
+- 镜像根那枚 `/MOK.cer` 是给 mmx64 导入用的：shim 验签失败拉起 mmx64 后，
+  选 “Enroll key from disk”、选这块盘、选 `MOK.cer`、确认、再选
+  “Reboot”，导入后 grub 的签名就能过了。证书取自 `--key-dir` 下的
+  `MOK.cer`（没有就用 `MOK.crt` 转成 DER），也可用 `--cert FILE` 指定。
+- grub 本体在 memdisk 里带了一个引导壳：先 `search --file --set=root /grub.cfg`
+  把 root 指到镜像所在分区，再 `configfile /grub.cfg`，否则
+  `chainloader /USB_Mass_Storage.efi` 会去 memdisk 里找路径。菜单要改直接改镜像
+  根上的 `/grub.cfg` 即可。
+- `--disk` 额外产出一个带 GPT 的整盘镜像 `efi-disk.img`（单 ESP 分区，EF00，
+  2048 扇区对齐），可直接 dd 到 U 盘；只用 `efi.img` 时把它写进现有 ESP 分区。
+- 下载缓存在 `build/efi-img-cache/`，`--refresh` 强制重下。上游版本号集中在
+  脚本顶部的 `*_URL` 变量里。
+- 依赖：mtools（mformat/mcopy/mmd）、mkfs.vfat、curl、grub-mkstandalone；
+  `--disk` 另需 sgdisk。
+
+QEMU 验证（OVMF，Secure Boot 关）：把 `efi.img` 当 USB 盘挂上，能正常进 grub
+菜单、自动/手动启动 `USB Mass Storage UEFI`；选 `shutdown` 会让 QEMU 直接退出。
+
 ## 构建
 
     cd usb_mass_storage/edk2

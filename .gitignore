@@ -5,3 +5,6 @@ edk2/.cache/
 __pycache__/
 *.efi
 MOK.*
+build/
+efi.img
+efi-disk.img
