@@ -26,7 +26,12 @@
   BaseMemoryLib
   PrintLib
   UefiRuntimeServicesTableLib
+  IoLib
 
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
+
+[Guids]
+  gEfiAcpi20TableGuid
+  gEfiAcpi10TableGuid

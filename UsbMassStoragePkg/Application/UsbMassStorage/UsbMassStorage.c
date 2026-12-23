@@ -26,6 +26,9 @@
 #include <Protocol/DevicePath.h>
 #include <Library/DevicePathLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Library/IoLib.h>
+#include <Guid/Acpi.h>
+#include <IndustryStandard/Acpi50.h>
 
 #include "Usb.h"
 #include "UsbIo.h"
@@ -3119,6 +3122,155 @@ StopUsb (
 }
 
 
+/* ---------------- ACPI S5 关机 ---------------- */
+
+#define ACPI_SLP_TYP_OFFSET  10
+#define ACPI_SLP_EN          BIT13
+/* 本机 DSDT: Name(_S5, Package{0x07,0,0,0})，解析失败时用它兜底 */
+#define ACPI_S5_SLP_TYP_DFLT 7
+
+/**
+  在 AML 表里查找 Name(_S5, Package{...}) 的第一个元素，返回 SLP_TYP。
+  找不到返回 -1。
+**/
+static INTN
+AcpiFindS5SleepType (
+  IN EFI_ACPI_DESCRIPTION_HEADER  *Table
+  )
+{
+  UINT8   *Base;
+  UINT8   *End;
+  UINT8   *P;
+  UINT32  Len;
+  UINT32  I;
+
+  if (Table == NULL || Table->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) {
+    return -1;
+  }
+  Base = (UINT8 *)Table;
+  Len  = Table->Length;
+  End  = Base + Len;
+
+  for (I = 0; I + 12 < Len; I++) {
+    if (CompareMem (Base + I, "_S5_", 4) != 0) {
+      continue;
+    }
+    /* 必须是 Name(_S5, Package{...})：NameOp 0x08 + _S5_ + PackageOp 0x12 */
+    if (I == 0 || Base[I - 1] != 0x08 || Base[I + 4] != 0x12) {
+      continue;
+    }
+    P = Base + I + 5;
+    if (P >= End) {
+      return -1;
+    }
+    /* 跳过 PkgLength（高两位表示后续长度字节数） */
+    P += 1 + (*P >> 6);
+    if (P + 2 >= End) {
+      return -1;
+    }
+    P++;                      /* 跳过 NumElements */
+    switch (*P) {
+      case 0x00: return 0;    /* ZeroOp */
+      case 0x01: return 1;    /* OneOp */
+      case 0x0A: return P[1]; /* BytePrefix */
+      default:   return -1;
+    }
+  }
+  return -1;
+}
+
+/**
+  直接按 ACPI 规范写 PM1 控制寄存器进入 S5（软关机）。
+  参考 GRUB grub_acpi_halt：从 RSDP 找 FACP，取 PM1a_CNT_BLK 与 DSDT 里的 _S5 SLP_TYP，
+  写 (SLP_TYP << 10) | SLP_EN。成功时机器应立刻断电；返回表示尚未断电。
+**/
+static VOID
+AcpiS5PowerOff (
+  VOID
+  )
+{
+  EFI_ACPI_2_0_ROOT_SYSTEM_DESCRIPTION_POINTER  *Rsdp;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Root;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Table;
+  EFI_ACPI_2_0_FIXED_ACPI_DESCRIPTION_TABLE     *Fadt;
+  EFI_ACPI_DESCRIPTION_HEADER                   *Dsdt;
+  UINTN                                         EntryCount;
+  UINTN                                         Index;
+  UINT64                                        Address;
+  UINTN                                         Pm1aCnt;
+  INTN                                          SleepType;
+  BOOLEAN                                       UseXsdt;
+
+  Rsdp = NULL;
+  if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi20TableGuid, (VOID **)&Rsdp)) ||
+      Rsdp == NULL) {
+    if (EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiAcpi10TableGuid, (VOID **)&Rsdp))) {
+      Rsdp = NULL;
+    }
+  }
+  if (Rsdp == NULL) {
+    return;
+  }
+
+  UseXsdt = (BOOLEAN)(Rsdp->Revision >= 2 && Rsdp->XsdtAddress != 0);
+  Root    = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)(UseXsdt ? Rsdp->XsdtAddress : Rsdp->RsdtAddress);
+  if (Root == NULL || Root->Length < sizeof (EFI_ACPI_DESCRIPTION_HEADER)) {
+    return;
+  }
+  EntryCount = (Root->Length - sizeof (EFI_ACPI_DESCRIPTION_HEADER)) /
+               (UseXsdt ? sizeof (UINT64) : sizeof (UINT32));
+
+  Fadt = NULL;
+  Dsdt = NULL;
+  for (Index = 0; Index < EntryCount; Index++) {
+    if (UseXsdt) {
+      Address = ((UINT64 *)(Root + 1))[Index];
+    } else {
+      Address = ((UINT32 *)(Root + 1))[Index];
+    }
+    if (Address == 0) {
+      continue;
+    }
+    Table = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Address;
+    if (Table->Signature == SIGNATURE_32 ('F', 'A', 'C', 'P') && Fadt == NULL) {
+      Fadt = (EFI_ACPI_2_0_FIXED_ACPI_DESCRIPTION_TABLE *)Table;
+    } else if (Table->Signature == SIGNATURE_32 ('D', 'S', 'D', 'T') && Dsdt == NULL) {
+      Dsdt = Table;
+    }
+  }
+  if (Fadt == NULL || Fadt->Header.Length < sizeof (EFI_ACPI_2_0_FIXED_ACPI_DESCRIPTION_TABLE)) {
+    return;
+  }
+
+  Pm1aCnt = Fadt->Pm1aCntBlk;
+  if (Fadt->XPm1aCntBlk.AddressSpaceId == EFI_ACPI_2_0_SYSTEM_IO &&
+      Fadt->XPm1aCntBlk.Address != 0) {
+    Pm1aCnt = (UINTN)Fadt->XPm1aCntBlk.Address;
+  }
+  if (Pm1aCnt == 0) {
+    return;
+  }
+
+  if (Dsdt == NULL) {
+    if (Fadt->XDsdt != 0) {
+      Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Fadt->XDsdt;
+    } else if (Fadt->Dsdt != 0) {
+      Dsdt = (EFI_ACPI_DESCRIPTION_HEADER *)(UINTN)Fadt->Dsdt;
+    }
+  }
+  SleepType = -1;
+  if (Dsdt != NULL) {
+    SleepType = AcpiFindS5SleepType (Dsdt);
+  }
+  if (SleepType < 0) {
+    SleepType = ACPI_S5_SLP_TYP_DFLT;
+  }
+
+  IoWrite16 (Pm1aCnt, (UINT16)((SleepType << ACPI_SLP_TYP_OFFSET) | ACPI_SLP_EN));
+  gBS->Stall (1500000);
+}
+
+
 /* ---------------- 入口 ---------------- */
 
 EFI_STATUS
@@ -3166,6 +3318,10 @@ UefiMain (
     }
     if (Action == MENU_ACT_POWEROFF) {
       ShowMessage (L"Powering off ...", FALSE);
+      gBS->SetWatchdogTimer (0, 0, 0, NULL);
+      /* 先按 ACPI 规范直接进 S5；GRUB 的 halt 也是这条路 */
+      AcpiS5PowerOff ();
+      /* 若还没断电，交给固件 ResetSystem 兜底 */
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
       gBS->Stall (2000000);
       continue;

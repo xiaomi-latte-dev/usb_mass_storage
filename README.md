@@ -119,8 +119,16 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
   把长按音量上映射成 SCAN_ESC、长按音量下映射成 0x0D（与电源键同码），
   所以不用软件计时。0x0D 在正在传输时会先挂起，等这一轮读写结束后再退出，
   不会掐断拷贝；串口/键盘环境里 q / ESC 同样可用。
-- Reboot / Power off 走 `gRT->ResetSystem`。没有 USB Device Mode 协议的
-  环境（如 QEMU）下菜单仍可用，Start 会给出提示。
+- Reboot 走 `gRT->ResetSystem(EfiResetWarm)`。Power off 不再依赖固件的
+  `ResetSystem(EfiResetShutdown)`（本机固件这条路径只会重启、不真正断电），
+  而是自己按 ACPI 规范进 S5：从 RSDP 找到 XSDT/RSDT 里的 FACP 与 DSDT，
+  取 `PM1a_CNT_BLK`（本机 0x404）和 DSDT 中 `Name(_S5, Package{...})` 的
+  `SLP_TYP`（本机 7，解析失败时用 7 兜底），用 `IoWrite16` 写
+  `(SLP_TYP << 10) | SLP_EN`（= 0x3C00），然后 `Stall` 1.5 s；仍未断电才
+  退回 `gRT->ResetSystem(EfiResetShutdown)`。这条路径与 GRUB 的 `halt`
+  （`grub_acpi_halt`）一致。另外关机前会先 `SetWatchdogTimer(0,0,0,NULL)`。
+  没有 USB Device Mode 协议的环境（如 QEMU）下菜单仍可用，Start 会给出提示；
+  在 OVMF/QEMU 里选 Power off 会让虚拟机直接断电退出，可以拿来做回归。
 
 ### 显示
 菜单不走 ConOut，而是直接操作 GOP：8x16 点阵按 2 倍放大逐像素绘制到
