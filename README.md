@@ -138,6 +138,10 @@ BIOS 的 UsbDeviceDxe 在设备 Configured（主机 SET_CONFIGURATION）后，�
 条只覆盖内容宽度。屏幕太小时自动退回 100%。找不到 GOP（例如串口控制台）
 时回退到原来的文本模式 80x25 输出。
 
+应用启动时会先对当前 GOP 模式再调用一次 `SetMode`（GRUB gfxterm 切分辨率后，
+GOP 报告的尺寸可能和硬件实际模式不一致，直接 Blt 会花屏）；若当前模式仍放不下
+界面（小于 512x272），会从固件支持的模式里挑最大的合规模式切过去。
+
 ### Secure Boot 签名
 
 产物默认不签名。要在开启 Secure Boot 的环境里加载，用本仓库 MOK 补签：
@@ -163,46 +167,49 @@ fedoraca 会替我们校验 grub 的签名。
 ## 启动盘（efi.img）
 
     ./scripts/make_efi_img.sh --key-dir ../xiaomi-latte-flash_tools/device_files
-    ./scripts/make_efi_img.sh -k ../xiaomi-latte-flash_tools/device_files --disk
+    ./scripts/make_efi_img.sh -k ../xiaomi-latte-flash_tools/device_files --no-disk
 
 生成 FAT32 的 `efi.img`（默认 64M），里面是：
 
-    /EFI/BOOT/BOOTX64.EFI   Fedora shim（微软签名，Secure Boot 打开也能过）
-    /EFI/BOOT/mmx64.efi     MOK 管理器，shim 验 grub 签名失败时拉起它导证书
-    /EFI/BOOT/grubx64.efi   上游 grub-mkstandalone 现场生成，用本仓库 MOK 签名
-    /grub.cfg               grub 菜单（timeout=5，链式加载下面这些）
-    /USB_Mass_Storage.efi   本程序
+    /EFI/BOOT/BOOTX64.EFI   Fedora shim（Fedora 官方签名）
+    /EFI/BOOT/mmx64.efi     MOK 管理器（Fedora 官方签名）
+    /EFI/BOOT/grubx64.efi   Fedora 45 GRUB 2.12（Fedora 官方签名，prefix=/EFI/BOOT）
+    /EFI/BOOT/grub.cfg      grub 菜单（英文，timeout=8，链式加载下面这些）
+    /USB_Mass_Storage.efi   本程序（本仓库 MOK 签名）
+    /KeyTool.efi            efitools 1.9.4 pbatard 构建（本仓库 MOK 签名）
     /setup_var.efi          datasone 的 setup_var 0.3.1，用来切 OTG（Setup:0x2a2）
     /MOK.cer                本仓库 MOK 证书（DER），mmx64 从这里“Enroll key from disk”
 
-菜单项：USB Mass Storage UEFI / enable OTG / disable OTG / reboot / shutdown /
-UEFI Firmware Setup（`fwsetup`，直接进固件 setup）。
+菜单项（英文）：USB Mass Storage (UEFI) / Enable OTG / Disable OTG /
+MOK Management (certificates/keys) / KeyTool (certificate manager) / Reboot /
+Shut down / UEFI Firmware Setup（`fwsetup`，直接进固件 setup）。
 
 要点：
 
-- shim 用 Fedora 官方那份（证书链挂在微软 db 上），但它的 fedoraca 只认 Fedora
-  签的 grub，所以 grub 不用 Fedora 的，改用上游 grub-mkstandalone 现场生成再用
-  本仓库 MOK 签名。MOK 已导入就直接进菜单；没导入则 shim 验签失败，自动拉起
-  mmx64.efi 让用户导入证书——这正是要的效果。
-- 三个被链式加载的二进制（grubx64.efi、USB_Mass_Storage.efi、setup_var.efi）
-  脚本都会用 `scripts/sign.sh` 补签，缺 MOK 密钥时只警告。
-- 镜像根那枚 `/MOK.cer` 是给 mmx64 导入用的：shim 验签失败拉起 mmx64 后，
-  选 “Enroll key from disk”、选这块盘、选 `MOK.cer`、确认、再选
-  “Reboot”，导入后 grub 的签名就能过了。证书取自 `--key-dir` 下的
-  `MOK.cer`（没有就用 `MOK.crt` 转成 DER），也可用 `--cert FILE` 指定。
-- grub 本体在 memdisk 里带了一个引导壳：先 `search --file --set=root /grub.cfg`
-  把 root 指到镜像所在分区，再 `configfile /grub.cfg`，否则
-  `chainloader /USB_Mass_Storage.efi` 会去 memdisk 里找路径。菜单要改直接改镜像
-  根上的 `/grub.cfg` 即可。
-- `--disk` 额外产出一个带 GPT 的整盘镜像 `efi-disk.img`（单 ESP 分区，EF00，
-  2048 扇区对齐），可直接 dd 到 U 盘；只用 `efi.img` 时把它写进现有 ESP 分区。
+- 引导链：shim → `grubx64.efi`（Fedora 官方签名 GRUB 2.12）→ `/EFI/BOOT/grub.cfg`。
+  shim、mmx64、grubx64 都用 Fedora 45 官方签名的版本（证书链挂在微软 db 上，
+  安全启动打开也能过），脚本不现场生成 grub。
+- 只给 `USB_Mass_Storage.efi` 和 `KeyTool.efi` 追加本仓库 MOK 签名；shim、mmx64、
+  grub 自带 Fedora 签名，不重复签。setup_var.efi 故意不签：Secure Boot 开着时
+  chainloader 会失败，菜单提示用户先关 Secure Boot 再执行。缺 MOK 密钥时只警告。
+- 镜像根那枚 `/MOK.cer` 是给 mmx64 导入用的：从菜单选“MOK Management（证书/密钥）”
+  （或 shim 验签失败自动拉起 mmx64），选 “Enroll key from disk”、选这块盘、选
+  `MOK.cer`、确认、再选 “Reboot”。证书取自 `--key-dir` 下的 `MOK.cer`（没有就用
+  `MOK.crt` 转成 DER），也可用 `--cert FILE` 指定。
+- 英文菜单、不加载外置字体：Fedora 版 grub 在 Secure Boot 开启时会进入 lockdown，
+  `loadfont` 会被 shim_lock 拒绝；英文菜单配 grub 内置字体在两种状态下都能显示。
+  菜单文字全部英文，字体不再生成、镜像里不再有 `/fonts/cjk.pf2`。
+- 关机：菜单里的 “Shut down” 用 grub 内置 `halt`（`grub_acpi_halt`，写 ACPI S5），
+  与本程序 Power off 走同一条路径，在本机能真正断电。
+- 默认额外产出一个带 GPT 的整盘镜像 `efi-disk.img`（单 ESP 分区，EF00 / EFIBOOT，
+  2048 扇区对齐），可直接 dd 到 U 盘；`--no-disk` 关掉整盘镜像，只用 `efi.img`
+  时把它写进现有 ESP 分区。
 - 下载缓存在 `build/efi-img-cache/`，`--refresh` 强制重下。上游版本号集中在
-  脚本顶部的 `*_URL` 变量里。
-- 依赖：mtools（mformat/mcopy/mmd）、mkfs.vfat、curl、grub-mkstandalone；
-  `--disk` 另需 sgdisk。
+  脚本顶部的 `*_URL` 变量里。依赖：mtools（mformat/mcopy/mmd）、mkfs.vfat、curl、
+  unzip、openssl；`--no-disk` 之外另需 sgdisk。
 
-QEMU 验证（OVMF，Secure Boot 关）：把 `efi.img` 当 USB 盘挂上，能正常进 grub
-菜单、自动/手动启动 `USB Mass Storage UEFI`；选 `shutdown` 会让 QEMU 直接退出。
+QEMU 验证（OVMF，Secure Boot 关）：把 `efi.img` 当 USB 盘挂上，GRUB 2.12 英文菜单
+正常显示 8 个菜单项，超时后链式加载 `USB_Mass_Storage.efi`。
 
 ## 构建
 

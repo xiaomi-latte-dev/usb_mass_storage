@@ -1,17 +1,20 @@
 #!/bin/bash
 # 生成 efi.img：一个可以直接当 U 盘 ESP 用的 FAT32 镜像，里面放
-#   shim(BOOTX64.EFI) -> grubx64.efi -> /grub.cfg 菜单
+#   shim(BOOTX64.EFI) -> grubx64.efi -> /EFI/BOOT/grub.cfg 菜单
 #   /USB_Mass_Storage.efi、/setup_var.efi（链式加载用）
 #   /EFI/BOOT/mmx64.efi（MOK 管理器，grub 签名校验失败时由 shim 拉起）
+#   /KeyTool.efi（第三方 efitools 证书管理，MOK 签名）
 #
-# 思路：shim 用 Fedora 官方签名的那份（微软证书链，Secure Boot 打开也能过），
-# 但它内嵌的 fedoraca 只认 Fedora 签的 grub，所以 grub 一律用上游
-# grub-mkstandalone 现场生成、再用本仓库 MOK 签名。这样：
-#   - MOK 已导入：shim 验 MOK 签名通过 -> 进 grub 菜单；
-#   - MOK 没导入：shim 验签失败 -> 自动拉起 mmx64.efi 让用户导入证书。
+# 思路：shim、mmx64 与 grubx64 都用 Fedora 官方签名的版本（证书链挂在微软 db 上，
+# Secure Boot 打开也能过），只有我们自己编的 USB_Mass_Storage.efi 和第三方
+# KeyTool.efi 用本仓库 MOK 签名。MOK 没导入时 USB_Mass_Storage.efi 会被 Secure Boot
+# 拒绝，需先从菜单进“MOK 管理”（mmx64.efi）或固件设置导入 MOK 证书。
+#
+# 菜单用英文、不加载外置字体：Fedora 版 grub 在 Secure Boot 开启时会进入 lockdown，
+# loadfont 会被 shim_lock 拒绝；英文菜单配 grub 内置字体在两种状态下都能显示。
 #
 # 用法：
-#   scripts/make_efi_img.sh [-o OUT] [-s SIZE] [-c CACHE] [-k KEYDIR] [--cert FILE] [--refresh] [--disk]
+#   scripts/make_efi_img.sh [-o OUT] [-s SIZE] [-c CACHE] [-k KEYDIR] [--cert FILE] [--refresh] [--no-disk]
 #
 #   -o, --out FILE     输出镜像，默认 efi.img（相对仓库根）
 #   -s, --size SIZE    FAT 镜像大小，默认 64M
@@ -20,9 +23,8 @@
 #       --cert FILE    放进镜像根、给 mmx64 导入用的证书，默认取 --key-dir 下的
 #                      MOK.cer（退回 MOK.crt）
 #   -e, --efi FILE     USB_Mass_Storage.efi 路径，默认 <仓库根>/USB_Mass_Storage.efi
-#       --grub FILE    用现成的 grubx64.efi，跳过 grub-mkstandalone
 #       --refresh      重新下载（默认缓存命中就复用）
-#       --disk         额外套一层 GPT 整盘镜像（OUT 同名加 -disk 后缀）
+#       --no-disk      不生成 GPT 整盘镜像，只输出 OUT（默认会生成 OUT 同名加 -disk 后缀的整盘镜像）
 #       --no-sign      不签名（产物只能在 Secure Boot 关闭时用）
 #   -h, --help         显示本帮助
 set -eu
@@ -34,15 +36,17 @@ CACHE=$REPO/build/efi-img-cache
 KEY_DIR=$PWD
 CERT_FILE=
 EFI_FILE=$REPO/USB_Mass_Storage.efi
-GRUB_EFI=
 REFRESH=0
-MAKE_DISK=0
+MAKE_DISK=1
 DO_SIGN=1
 
 # 上游地址（换版本只改这里）
 SETUP_VAR_URL=https://github.com/datasone/setup_var.efi/releases/download/0.3.1/setup_var.efi
+# KeyTool.efi 取 pbatard 维护的 efitools 1.9.4（上游原版没适配 gnu-efi 3.0，编不过）
+KEYTOOL_ZIP_URL=https://github.com/pbatard/efitools/releases/download/v1.9.4/x64.zip
 SHIM_URL=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/EFI/BOOT/BOOTX64.EFI
 MMX64_URL=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/EFI/BOOT/mmx64.efi
+GRUB_URL=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/os/EFI/BOOT/grubx64.efi
 
 usage() {
     awk 'NR > 1 { if ($0 == "set -eu") exit; sub(/^# ?/, ""); print }' "$0"
@@ -66,10 +70,8 @@ while [ $# -gt 0 ]; do
         --cert=*)     CERT_FILE=${1#*=}; shift ;;
         -e|--efi)     [ $# -ge 2 ] || { echo "错误：$1 需要参数" >&2; exit 2; }; EFI_FILE=$2; shift 2 ;;
         --efi=*)      EFI_FILE=${1#*=}; shift ;;
-        --grub)       [ $# -ge 2 ] || { echo "错误：$1 需要参数" >&2; exit 2; }; GRUB_EFI=$2; shift 2 ;;
-        --grub=*)     GRUB_EFI=${1#*=}; shift ;;
         --refresh)    REFRESH=1; shift ;;
-        --disk)       MAKE_DISK=1; shift ;;
+        --no-disk)    MAKE_DISK=0; shift ;;
         --no-sign)    DO_SIGN=0; shift ;;
         -h|--help)    usage; exit 0 ;;
         -*)           echo "错误：未知参数 $1" >&2; usage >&2; exit 2 ;;
@@ -77,7 +79,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for t in mformat mcopy mmd mkfs.vfat curl sha256sum; do need "$t"; done
+for t in mformat mcopy mmd mkfs.vfat curl sha256sum unzip; do need "$t"; done
 [ -f "$EFI_FILE" ] || { echo "错误：找不到 $EFI_FILE（先构建并签名）" >&2; exit 1; }
 
 mkdir -p "$CACHE"
@@ -102,6 +104,8 @@ download() {
 download "$SETUP_VAR_URL" "$CACHE/setup_var.efi"
 download "$SHIM_URL"      "$CACHE/BOOTX64.EFI"
 download "$MMX64_URL"     "$CACHE/mmx64.efi"
+download "$GRUB_URL" "$CACHE/grubx64.efi"
+download "$KEYTOOL_ZIP_URL" "$CACHE/efitools-x64.zip"
 
 # 证书：mmx64 只能从磁盘导入用户自己的证书，镜像根要放一份（DER/PEM 都行）。
 if [ -z "$CERT_FILE" ]; then
@@ -127,29 +131,60 @@ cp -f "$EFI_FILE"            "$WORK/USB_Mass_Storage.efi"
 cp -f "$CACHE/setup_var.efi" "$WORK/setup_var.efi"
 cp -f "$CACHE/BOOTX64.EFI"   "$WORK/BOOTX64.EFI"
 cp -f "$CACHE/mmx64.efi"     "$WORK/mmx64.efi"
+# 使用 Fedora grubx64.efi（自带 Fedora 签名，prefix=/EFI/BOOT）
+cp -f "$CACHE/grubx64.efi" "$WORK/grubx64.efi"
+# KeyTool.efi 是 efitools 的证书/密钥管理工具，可离线增删 MokList/db/dbx/KEK/PK
+unzip -p "$CACHE/efitools-x64.zip" KeyTool.efi > "$WORK/KeyTool.efi"
 
 # ---------------------------------------------------------------- 2. grub.cfg
-# 镜像根上的 /grub.cfg 就是菜单本体，改这一份就行（不用重做镜像里的 grub）。
+# Fedora grub 的 prefix 是 /EFI/BOOT，菜单放在 /EFI/BOOT/grub.cfg。
 cat > "$WORK/grub.cfg" <<'GRUBCFG'
-set timeout=5
+set timeout=8
 
-menuentry "USB Mass Storage UEFI" {
+menuentry "USB Mass Storage (UEFI)" {
     chainloader /USB_Mass_Storage.efi
 }
 
-menuentry "enable OTG - need disabled SecureBoot and reboot" {
-    chainloader /setup_var.efi Setup:0x2a2=0x1
+menuentry "Enable OTG (disable Secure Boot first, reboot to apply)" {
+    if chainloader /setup_var.efi --reboot=auto Setup:0x2a2=0x1; then
+        boot
+    else
+        echo "Cannot load unsigned setup_var.efi."
+        echo "If Secure Boot is enabled, disable it in UEFI Firmware Setup first."
+        sleep 10
+    fi
 }
 
-menuentry "disable OTG - need disabled SecureBoot and reboot" {
-    chainloader /setup_var.efi Setup:0x2a2=0x3
+menuentry "Disable OTG (disable Secure Boot first, reboot to apply)" {
+    if chainloader /setup_var.efi --reboot=auto Setup:0x2a2=0x3; then
+        boot
+    else
+        echo "Cannot load unsigned setup_var.efi."
+        echo "If Secure Boot is enabled, disable it in UEFI Firmware Setup first."
+        sleep 10
+    fi
 }
 
-menuentry "reboot" {
+menuentry "MOK Management (certificates/keys)" {
+    terminal_output console
+    chainloader /EFI/BOOT/mmx64.efi
+}
+
+menuentry "KeyTool (certificate manager)" {
+    terminal_output console
+    if chainloader /KeyTool.efi; then
+        boot
+    else
+        echo "Cannot load KeyTool.efi: enroll MOK certificate first under Secure Boot."
+        sleep 10
+    fi
+}
+
+menuentry "Reboot" {
     reboot
 }
 
-menuentry "shutdown" {
+menuentry "Shut down" {
     halt
 }
 
@@ -158,48 +193,24 @@ menuentry "UEFI Firmware Setup" {
 }
 GRUBCFG
 
-# ---------------------------------------------------------------- 3. grubx64.efi
-if [ -z "$GRUB_EFI" ]; then
-    need grub-mkstandalone
-    [ -d /usr/lib/grub/x86_64-efi ] || { echo "错误：缺 /usr/lib/grub/x86_64-efi（装 grub-efi-amd64-bin）" >&2; exit 1; }
-
-    # 内嵌引导壳：先把 root 指到含 /grub.cfg 的盘，再读真正的菜单；
-    # 否则 chainloader /USB_Mass_Storage.efi 会去 memdisk 里找路径。
-    cat > "$WORK/loader.cfg" <<'LOADER'
-search --no-floppy --file --set=root /grub.cfg
-if [ "$root" = "" ]; then
-    echo "找不到含 /grub.cfg 的分区"
-    sleep 10
-fi
-configfile /grub.cfg
-LOADER
-
-    MODULES="normal search search_fs_file part_gpt part_msdos fat chain reboot halt efifwsetup all_video efi_gop font minicmd test echo ls cat sleep"
-    echo "grub-mkstandalone 生成 grubx64.efi"
-    grub-mkstandalone -O x86_64-efi -d /usr/lib/grub/x86_64-efi \
-        --modules="$MODULES" --locales="" --themes="" --fonts="" \
-        -o "$WORK/grubx64.efi" \
-        "boot/grub/grub.cfg=$WORK/loader.cfg"
-else
-    cp -f "$GRUB_EFI" "$WORK/grubx64.efi"
-    echo "使用现成 grub：$GRUB_EFI（它得自己会读 /grub.cfg）"
-fi
-
-# ---------------------------------------------------------------- 4. 签名
+# ---------------------------------------------------------------- 3. 签名
 SIGN_ARGS=()
 if [ -n "$KEY_DIR" ]; then
     SIGN_ARGS=(--key-dir "$KEY_DIR")
 fi
 if [ "$DO_SIGN" = 1 ]; then
-    # 三个链式加载的二进制都得是 MOK 签的，否则 Secure Boot 下验签不过。
-    for f in grubx64.efi USB_Mass_Storage.efi setup_var.efi; do
+    # 只签自己编的 USB_Mass_Storage.efi 与第三方 KeyTool.efi。
+    # shim(BOOTX64.EFI)、mmx64.efi、grubx64.efi 都自带 Fedora 官方签名，
+    # 不再追加 MOK 签名。 setup_var.efi 故意不签：Secure Boot 开着时 chainloader
+    # 会失败，菜单负责提示用户先关 Secure Boot 再执行。
+    for f in USB_Mass_Storage.efi KeyTool.efi; do
         "$REPO/scripts/sign.sh" "${SIGN_ARGS[@]}" "$WORK/$f"
     done
 else
     echo "跳过签名（--no-sign）：只适用于 Secure Boot 关闭" >&2
 fi
 
-# ---------------------------------------------------------------- 5. FAT 镜像
+# ---------------------------------------------------------------- 4. FAT 镜像
 OUT_ABS=$(realpath -m -- "$OUT")
 mkdir -p "$(dirname -- "$OUT_ABS")"
 echo "创建 FAT32 镜像：$OUT_ABS（$SIZE）"
@@ -213,12 +224,13 @@ mcopy -i "$OUT_ABS" "$WORK/mmx64.efi"            ::/EFI/BOOT/mmx64.efi
 mcopy -i "$OUT_ABS" "$WORK/grubx64.efi"          ::/EFI/BOOT/grubx64.efi
 mcopy -i "$OUT_ABS" "$WORK/USB_Mass_Storage.efi" ::/USB_Mass_Storage.efi
 mcopy -i "$OUT_ABS" "$WORK/setup_var.efi"        ::/setup_var.efi
-mcopy -i "$OUT_ABS" "$WORK/grub.cfg"             ::/grub.cfg
+mcopy -i "$OUT_ABS" "$WORK/KeyTool.efi"          ::/KeyTool.efi
+mcopy -i "$OUT_ABS" "$WORK/grub.cfg"             ::/EFI/BOOT/grub.cfg
 if [ -f "$WORK/MOK.cer" ]; then
     mcopy -i "$OUT_ABS" "$WORK/MOK.cer"           ::/MOK.cer
 fi
 
-# ---------------------------------------------------------------- 6. 可选：GPT 整盘
+# ---------------------------------------------------------------- 5. 可选：GPT 整盘
 if [ "$MAKE_DISK" = 1 ]; then
     need sgdisk
     DISK=${OUT_ABS%.img}-disk.img
@@ -234,7 +246,7 @@ if [ "$MAKE_DISK" = 1 ]; then
     sgdisk -p "$DISK" | sed -n '1,20p'
 fi
 
-# ---------------------------------------------------------------- 7. 汇总
+# ---------------------------------------------------------------- 6. 汇总
 echo
 echo "=== 内容 ==="
 mdir -/ -i "$OUT_ABS" ::/ | sed 's/^/  /'
