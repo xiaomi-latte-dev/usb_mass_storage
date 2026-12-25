@@ -3302,11 +3302,18 @@ StopUsb (
   VOID
   )
 {
-  if (mUsb == NULL || !mUsbBound) {
-    return;
+  if (mUsb != NULL && mUsbBound) {
+    mUsb->Stop (mUsb);
+    mUsb->DisConnect (mUsb);
+    /* DisConnect 会把 SWID 切回主机模式（XhciSwitchSwid(FALSE)），而重新把
+       SWID 切回设备模式只发生在 UsbdInit 里——它只在 InitXdci 且驱动内部
+       XdciInitialized==FALSE 时才被调用。所以这里必须 UnBind 让驱动把内部
+       状态清回“未初始化”，并把 mUsbBound 复位，下次 StartUsb 才会重新
+       InitXdci（重新切 SWID、重新软复位控制器、重新布事件缓冲）再 Bind。
+       否则会出现“第一次能枚举、第二次失败”的现象。 */
+    mUsb->UnBind (mUsb);
+    mUsbBound = FALSE;
   }
-  mUsb->Stop (mUsb);
-  mUsb->DisConnect (mUsb);
   mConfigured = FALSE;
   mXferDone   = FALSE;
   mBotReset   = FALSE;
