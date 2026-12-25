@@ -20,6 +20,11 @@ BIOS 的 UsbDeviceDxe（dwc_xdci 驱动）TRB 只写 BuffPtrLow、BuffPtrHigh �
 纯 32 位 DMA。本应用：
 - 所有 bulk 传输缓冲（CBW 512B、CSW 512B、数据缓冲最大 1MB）都用
   gBS->AllocatePages(AllocateMaxAddress, ..., <= 0xFFFFFFFF) 分配，保证 < 4GB；
+- InitXdci 之前替换 gBS->AllocatePages/AllocatePool/FreePool：AllocateAnyPages
+  改为 AllocateMaxAddress 且上限 4GB-1；<=64KB 的 AllocatePool 从 32MB 低位
+  竞技场（EfiBootServicesData）顺序切出，FreePool 忽略竞技场内的地址。固件的
+  XDCI_CORE_HANDLE（内嵌事件环/TRB）与 EP0 缓冲因此落到 4GB 以下；竞技场常驻到
+  应用退出。共享界面第 13 行显示 `arena <peak>/<size>KB hk<installed>`；
 - 每次 bulk 传输限制 1MB 分块，降低突发功耗。
 
 ## 传输性能

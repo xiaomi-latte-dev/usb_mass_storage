@@ -260,6 +260,18 @@ static volatile UINT32              mXferLen;
 static volatile BOOLEAN             mBotReset;
 static BOT_SENSE                    mSense;
 
+/* ---- gBS->AllocatePool/AllocatePages 低地址重定向（feature/lowmem-hooks） ---- */
+static EFI_ALLOCATE_PAGES  mOrigAllocatePages;
+static EFI_ALLOCATE_POOL   mOrigAllocatePool;
+static EFI_FREE_POOL       mOrigFreePool;
+static BOOLEAN             mHooksInstalled;
+
+#define LOWPOOL_ARENA_BYTES   (32 * 1024 * 1024)
+static UINT8  *mLowArenaBase;
+static UINTN   mLowArenaSize;
+static UINTN   mLowArenaUsed;
+static UINTN   mLowArenaPeak;
+
 static VOID
 PutBe16 (
   IN OUT UINT8   *P,
@@ -334,6 +346,123 @@ AllocLow (
   SetMem ((VOID *)(UINTN)Addr, Pages * EFI_PAGE_SIZE, 0);
   return (VOID *)(UINTN)Addr;
 }
+
+/* ---------------- gBS->AllocatePool/AllocatePages 低地址重定向 ----------------
+   需求：固件在 XDCI_CORE_HANDLE 里内嵌 EventBuffers[]/TRB 环，而 XdciDWC.c
+   用 (UINT32)(UINTN) 把它们的地址截成 32 位、且把 GEVNTADR 高 32 位写 0。
+   因此这些结构只要落在 4GB 以上，控制器就把事件写到错误的低地址，固件收不到
+   CONNECT/RESET/SETUP，主机报“未知设备”。最硬的办法是把固件的池/页分配整体
+   钉到 4GB 以下：
+     - AllocatePages：把 AllocateAnyPages 改写成 AllocateMaxAddress <= 4GB-1；
+     - AllocatePool ：从小到大分配都从一块预先准备好的低地址竞技场(bump)切出，
+                      并用 FreePool 钩子忽略对竞技场块的释放（不回真池，避免下
+                      一次分配到高位）。
+   只重定向“小”池分配(<=64KB)，大块仍走系统池——DMA 结构都是小对象，而大块
+   分配（如整盘缓存）不是 DMA 描述符，放高位也无妨。 */
+
+static
+EFI_STATUS
+EFIAPI
+HookAllocatePages (
+  IN     EFI_ALLOCATE_TYPE     Type,
+  IN     EFI_MEMORY_TYPE       MemoryType,
+  IN     UINTN                 Pages,
+  IN OUT EFI_PHYSICAL_ADDRESS  *Memory
+  )
+{
+  EFI_STATUS  Status;
+
+  if (Type == AllocateAnyPages && Memory != NULL) {
+    *Memory = (EFI_PHYSICAL_ADDRESS)(USB_DMA_LIMIT - 1);
+    Status  = mOrigAllocatePages (AllocateMaxAddress, MemoryType, Pages, Memory);
+    if (!EFI_ERROR (Status)) {
+      return Status;
+    }
+    /* 低位放不下就退回原始语义，避免把整机内存分配搞挂 */
+  }
+  return mOrigAllocatePages (Type, MemoryType, Pages, Memory);
+}
+
+static
+EFI_STATUS
+EFIAPI
+HookFreePool (
+  IN VOID  *Buffer
+  )
+{
+  if (mLowArenaBase != NULL &&
+      (UINT8 *)Buffer >= mLowArenaBase &&
+      (UINT8 *)Buffer <  mLowArenaBase + mLowArenaSize) {
+    return EFI_SUCCESS;      /* 竞技场内的块不回真池 */
+  }
+  return mOrigFreePool (Buffer);
+}
+
+static
+EFI_STATUS
+EFIAPI
+HookAllocatePool (
+  IN  EFI_MEMORY_TYPE  PoolType,
+  IN  UINTN            Size,
+  OUT VOID             **Buffer
+  )
+{
+  UINTN  Aligned;
+
+  if (Buffer == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  *Buffer = NULL;
+  if (Size != 0 && Size <= 65536 && mLowArenaBase != NULL) {
+    Aligned = (mLowArenaUsed + 7) & ~(UINTN)7;
+    if (Aligned + Size <= mLowArenaSize) {
+      *Buffer       = mLowArenaBase + Aligned;
+      mLowArenaUsed = Aligned + Size;
+      if (mLowArenaUsed > mLowArenaPeak) {
+        mLowArenaPeak = mLowArenaUsed;
+      }
+      return EFI_SUCCESS;
+    }
+  }
+  return mOrigAllocatePool (PoolType, Size, Buffer);
+}
+
+/* 返回 TRUE 表示钩子已装好；FALSE 表示没拿到竞技场 */
+static
+BOOLEAN
+InstallLowMemRedirect (
+  VOID
+  )
+{
+  EFI_PHYSICAL_ADDRESS  Addr;
+  UINTN                 Pages;
+
+  if (mHooksInstalled) {
+    return TRUE;
+  }
+  Pages = EFI_SIZE_TO_PAGES (LOWPOOL_ARENA_BYTES);
+  Addr  = (EFI_PHYSICAL_ADDRESS)(USB_DMA_LIMIT - 1);
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr))) {
+    return FALSE;
+  }
+  SetMem ((VOID *)(UINTN)Addr, Pages * EFI_PAGE_SIZE, 0);
+  mLowArenaBase = (UINT8 *)(UINTN)Addr;
+  mLowArenaSize = Pages * EFI_PAGE_SIZE;
+  mLowArenaUsed = 0;
+  mLowArenaPeak = 0;
+
+  mOrigAllocatePages = gBS->AllocatePages;
+  mOrigAllocatePool  = gBS->AllocatePool;
+  mOrigFreePool      = gBS->FreePool;
+  gBS->AllocatePages = HookAllocatePages;
+  gBS->AllocatePool  = HookAllocatePool;
+  gBS->FreePool      = HookFreePool;
+  mHooksInstalled    = TRUE;
+  return TRUE;
+}
+
+/* 注意：不主动卸载。竞技场一经装好即存活到本应用结束，代价是常驻 32MB
+   低位 BootServices 内存；驱动在多次共享会话间复用的缓冲都落在其中。 */
 
 /* ---------------- USB 描述符 ---------------- */
 
@@ -2948,6 +3077,10 @@ SharingScreenDraw (
   UnicodeSPrint (Line, sizeof (Line), L"  XDCI timer %d  Cfg %d",
                  (UINTN)SharePollTimerState (), (INT32)(mConfigured ? 1 : 0));
   UiPut (12, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  arena %d/%dKB hk%d",
+                 (INT32)(mLowArenaPeak / 1024), (INT32)(mLowArenaSize / 1024),
+                 (INT32)(mHooksInstalled ? 1 : 0));
+  UiPut (13, Line);
 
   mShareScreenUp  = TRUE;
   mShareTick      = 0;
@@ -3027,6 +3160,10 @@ SharingScreenTick (
   UnicodeSPrint (Line, sizeof (Line), L"  XDCI timer %d  Cfg %d",
                  (UINTN)SharePollTimerState (), (INT32)(mConfigured ? 1 : 0));
   UiPut (12, Line);
+  UnicodeSPrint (Line, sizeof (Line), L"  arena %d/%dKB hk%d",
+                 (INT32)(mLowArenaPeak / 1024), (INT32)(mLowArenaSize / 1024),
+                 (INT32)(mHooksInstalled ? 1 : 0));
+  UiPut (13, Line);
 }
 
 /* 结束共享：停掉节拍定时器，避免退出后还在跑 */
@@ -3130,6 +3267,12 @@ StartUsb (
   mDevObj.DataCallback   = BotDataCallback;
 
   if (!mUsbBound) {
+    /* 把 gBS->AllocatePool/AllocatePages 钩到 4GB 以下（低地址重定向）。
+       这样固件的 XDCI_CORE_HANDLE（约 13KB，内嵌事件环/TRB）与 EP0/描述符
+       缓冲(512B) 一律落到低位。 */
+    if (!InstallLowMemRedirect ()) {
+      return EFI_OUT_OF_RESOURCES;
+    }
     St = mUsb->InitXdci (mUsb);
     if (EFI_ERROR (St) && St != EFI_ALREADY_STARTED) {
       return St;
